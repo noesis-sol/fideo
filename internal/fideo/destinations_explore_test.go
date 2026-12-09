@@ -1,0 +1,685 @@
+//go:build formal
+
+package fideo
+
+// Which file an encode writes is decided from file names: resolveOutputPath,
+// inPlaceDest, tempOutputPath, markInPlaceCollisions, sameDestination and the
+// overwrite prompt's clobbersOtherFile. This check lays out every small
+// directory drawn from dsNames (shared stems, case variants, names that look
+// like fideo's own outputs, one name in two Unicode forms) on the real
+// filesystem, runs a batch over it through the real handlers, and tests where
+// the encodes wrote against the properties in dsProperties.
+//
+// The worker is a stand-in plugged in through model.launch: once the handler
+// that launched it has returned, it writes a marked file where ffmpeg would,
+// and for --overwrite it calls the real createScratch and finishInPlace. Run it through the verify-output-destinations skill
+// (scripts/verify-destinations.sh).
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+type dsProperty struct{ name, promise, harm string }
+
+var dsProperties = []dsProperty{
+	{"OneWriterPerFile",
+		"No two encodes of a batch write the same file: not an output, not a scratch file, not an --overwrite destination.",
+		"One encode's video overwrites another's. With --overwrite a source is replaced by a different video."},
+	{"AskBeforeOverwrite",
+		"A file that was there before the batch, other than an encode's own source, is written over only after the prompt named it and the user chose Overwrite.",
+		"A video nobody was asked about is destroyed."},
+	{"EveryVideoKept",
+		"With --overwrite, every selected video is still on disk complete when the batch ends: its original, or its own re-encode. Two sources that share a destination are both refused.",
+		"A video is replaced by another video's re-encode and is gone."},
+}
+
+const (
+	dsNFC = "é"  // é as one code point
+	dsNFD = "é" // é as e plus a combining accent
+)
+
+// dsNames is what a directory is drawn from. Each name is there for a reason:
+// a shared stem, a case variant, a name that looks like the suffix
+// resolveOutputPath adds, a name that looks like an output, and one stem in the
+// two forms Unicode allows, which some filesystems treat as one name.
+var dsNames = []string{
+	"a.mp4", "a.mov", "a.mkv", "a.MP4", "A.mov",
+	"a_mov.mp4",
+	"out_a.mp4", "out_a_mov.mp4",
+	dsNFC + ".mp4", dsNFC + ".mov", dsNFD + ".mov", dsNFD + ".mkv",
+}
+
+// dsShow spells a name so that the two forms of é can be told apart.
+func dsShow(name string) string {
+	name = strings.ReplaceAll(name, dsNFC, "é[one code point]")
+	return strings.ReplaceAll(name, dsNFD, "é[e + accent]")
+}
+
+// dsBatch is one batch: a directory, a selection, the flags, and how the user
+// answers every overwrite prompt.
+type dsBatch struct {
+	names     []string // the directory's videos, in row order
+	selected  []bool
+	format    string // --format, "" for none
+	inPlace   bool   // --overwrite
+	slots     int    // maxConcurrent
+	overwrite bool   // the user answers Overwrite to every prompt; otherwise Skip
+}
+
+func (b dsBatch) key() string {
+	return fmt.Sprintf("%q %v format=%q inPlace=%v slots=%d overwrite=%v", b.names, b.selected, b.format, b.inPlace, b.slots, b.overwrite)
+}
+
+func (b dsBatch) describe() string {
+	var rows []string
+	for i, name := range b.names {
+		mark := " "
+		if b.selected[i] {
+			mark = "x"
+		}
+		rows = append(rows, fmt.Sprintf("[%s] %s", mark, dsShow(name)))
+	}
+	flags := "no flags"
+	switch {
+	case b.inPlace && b.format != "":
+		flags = "--overwrite --format " + b.format
+	case b.inPlace:
+		flags = "--overwrite"
+	case b.format != "":
+		flags = "--format " + b.format
+	}
+	answer := "Skip"
+	if b.overwrite {
+		answer = "Overwrite"
+	}
+	return fmt.Sprintf("%s | %s | %d at a time | the user answers %s to every prompt", strings.Join(rows, ", "), flags, b.slots, answer)
+}
+
+// dsEncode is one encode the stand-in worker has started.
+type dsEncode struct {
+	idx     int
+	src     string
+	dest    string // the output file, or the --overwrite destination
+	scratch string // --overwrite only
+}
+
+// dsState is a batch in progress.
+type dsState struct {
+	b        dsBatch
+	dir      string
+	paths    []string
+	now      time.Time
+	launched []dsEncode // started by the handler that is still running; nothing written yet
+	inflight []dsEncode // writing
+	started  map[int]dsEncode
+	asked    map[int]bool // directory file k was named by a prompt that got Overwrite
+	prompts  int
+	steps    []string
+	broken   map[string]string
+}
+
+func (st *dsState) clock() time.Time { return st.now }
+
+func (st *dsState) fail(property, format string, args ...any) {
+	if _, seen := st.broken[property]; !seen {
+		st.broken[property] = fmt.Sprintf(format, args...)
+	}
+}
+
+func (st *dsState) note(format string, args ...any) {
+	st.steps = append(st.steps, fmt.Sprintf(format, args...))
+}
+
+// dsOriginal and dsEncode are what the files hold: every file in the directory
+// starts with content of its own, and each encode writes content of its own,
+// so what a file holds says which video it is. An encode is shorter than an
+// original, as finishInPlace keeps a source its re-encode does not shrink.
+func dsOriginal(name string) []byte {
+	head := "original of " + name + " "
+	return []byte(head + strings.Repeat("o", 200-len(head)))
+}
+
+func dsEncodeOf(name string) []byte { return []byte("encode of " + name) }
+
+func (st *dsState) show(path string) string { return dsShow(filepath.Base(path)) }
+
+// dsHeld is what a file holds: nothing (it is missing), the original of
+// directory file k, the encode of directory file k, or something else.
+type dsHeld struct {
+	kind string // "missing", "original", "encode" or "other"
+	k    int
+}
+
+// held reads the file at path once. It goes by content, never by name: whether
+// two names are one file is for the filesystem to say.
+func (st *dsState) held(path string) dsHeld {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return dsHeld{kind: "missing"}
+	}
+	for k := range st.b.names {
+		switch {
+		case bytes.Equal(b, dsOriginal(st.b.names[k])):
+			return dsHeld{"original", k}
+		case bytes.Equal(b, dsEncodeOf(st.b.names[k])):
+			return dsHeld{"encode", k}
+		}
+	}
+	return dsHeld{kind: "other"}
+}
+
+func (st *dsState) say(h dsHeld) string {
+	switch h.kind {
+	case "original":
+		return "the original of " + dsShow(st.b.names[h.k])
+	case "encode":
+		return "the encode of " + dsShow(st.b.names[h.k])
+	case "missing":
+		return "missing"
+	}
+	return "something else"
+}
+
+// what says in words which video the file at path holds.
+func (st *dsState) what(path string) string { return st.say(st.held(path)) }
+
+// launch stands in for processFile's first lines: it only takes note of the
+// encode. The real worker runs ffprobe and then ffmpeg in a goroutine of its
+// own, so no file of its appears until long after the handler that launched it
+// has returned. A handler that starts two files therefore never sees the first
+// one's output on disk when it decides about the second.
+func (st *dsState) launch(m model, idx int, _ context.Context, _ context.CancelFunc, _ int) tea.Cmd {
+	e := dsEncode{idx: idx, src: m.files[idx].path, dest: m.files[idx].outPath}
+	if e.dest == "" {
+		e.dest = m.resolveOutputPath(idx) // processFile's fallback
+	}
+	if st.b.inPlace {
+		e.scratch = tempOutputPath(e.dest, e.src)
+		st.note("fideo starts %s, to replace %s through the scratch file %s", st.show(e.src), st.show(e.dest), st.show(e.scratch))
+	} else {
+		st.note("fideo starts %s, writing %s", st.show(e.src), st.show(e.dest))
+	}
+	st.launched = append(st.launched, e)
+	st.started[idx] = e
+	return nil
+}
+
+// write stands in for the worker up to the point ffmpeg is writing: the
+// scratch file is made (createScratch) or the output file is opened.
+func (st *dsState) write(e dsEncode) {
+	at := st.held(e.dest)
+	if at.kind == "original" && at.k != e.idx && !st.asked[at.k] {
+		st.fail("AskBeforeOverwrite", "%s's encode starts over %s, which was there before the batch, and no prompt got Overwrite for it",
+			st.show(e.src), st.show(e.dest))
+	}
+	written := e.dest
+	if st.b.inPlace {
+		written = e.scratch
+		at = st.held(e.scratch)
+		if at.kind == "original" {
+			st.fail("AskBeforeOverwrite", "%s's scratch file is %s, which createScratch removes", st.show(e.src), dsShow(st.b.names[at.k]))
+		}
+	}
+	if at.kind == "encode" && at.k != e.idx {
+		st.fail("OneWriterPerFile", "%s's encode writes %s, which the encode of %s is writing or has written",
+			st.show(e.src), st.show(written), dsShow(st.b.names[at.k]))
+	}
+	if st.b.inPlace {
+		if err := createScratch(e.scratch); err != nil {
+			panic(fmt.Sprintf("createScratch(%s): %v", e.scratch, err))
+		}
+	}
+	if err := os.WriteFile(written, dsEncodeOf(st.b.names[e.idx]), 0o644); err != nil {
+		panic(fmt.Sprintf("writing %s: %v", written, err))
+	}
+	st.inflight = append(st.inflight, e)
+}
+
+// update hands msg to the real Update, then lets the encodes it launched
+// begin to write.
+func (st *dsState) update(m model, msg tea.Msg) model {
+	next, _ := m.Update(msg) // the commands are the spinner's tick and tea.Quit
+	for _, e := range st.launched {
+		st.write(e)
+	}
+	st.launched = nil
+	return next.(model)
+}
+
+// finish stands in for the rest of processFile and returns what it reports.
+func (st *dsState) finish(e dsEncode) doneMsg {
+	written := e.dest
+	if st.b.inPlace {
+		written = e.scratch
+	}
+	if at := st.held(written); at.kind != "encode" || at.k != e.idx {
+		st.fail("OneWriterPerFile", "%s's encode finishes and the file it wrote, %s, now holds %s",
+			st.show(e.src), st.show(written), st.say(at))
+	}
+	if !st.b.inPlace {
+		st.note("the encode of %s finishes", st.show(e.src))
+		return doneMsg{idx: e.idx}
+	}
+	if at := st.held(e.dest); at.kind == "encode" && at.k != e.idx {
+		st.fail("OneWriterPerFile", "%s's encode replaces %s, which the encode of %s has already replaced",
+			st.show(e.src), st.show(e.dest), dsShow(st.b.names[at.k]))
+	}
+	note, err := finishInPlace(e.scratch, e.dest, e.src)
+	if err != nil {
+		panic(fmt.Sprintf("finishInPlace(%s, %s, %s): %v", e.scratch, e.dest, e.src, err))
+	}
+	if note != "" {
+		st.note("the encode of %s finishes; finishInPlace keeps the file at %s (%s)", st.show(e.src), st.show(e.dest), note)
+	} else {
+		st.note("the encode of %s finishes; finishInPlace renames it over %s", st.show(e.src), st.show(e.dest))
+	}
+	return doneMsg{idx: e.idx, note: note}
+}
+
+type dsResult struct {
+	b       dsBatch
+	prompts int
+	steps   []string
+	disk    []string
+	broken  map[string]string
+}
+
+// dsLayout makes dir hold exactly names, each with its original content, and
+// reports whether the filesystem keeps them as that many separate files. A
+// case-insensitive filesystem does not keep a.mp4 and A.mp4 apart, and one that
+// normalises Unicode does not keep the two forms of é apart. It changes only
+// what a previous batch left different, as creating files is what takes time.
+func dsLayout(dir string, names []string) (separate bool, err error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	kept := 0
+	for _, e := range entries {
+		if slices.Contains(names, e.Name()) {
+			kept++
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			return false, err
+		}
+	}
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		if b, err := os.ReadFile(path); err == nil && bytes.Equal(b, dsOriginal(name)) {
+			continue
+		}
+		if err := os.WriteFile(path, dsOriginal(name), 0o644); err != nil {
+			return false, err
+		}
+		kept = -1 // something was written: count again
+	}
+	if kept == len(names) {
+		return true, nil
+	}
+	if entries, err = os.ReadDir(dir); err != nil {
+		return false, err
+	}
+	return len(entries) == len(names), nil
+}
+
+// dsRun lays b out in dir and runs it: enter, an answer to each prompt once it
+// has been up for promptSettle, and each encode finishing in the order they
+// started, with as many running side by side as the slots allow.
+func dsRun(b dsBatch, dir string) (res dsResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%s: %v", b.describe(), r)
+		}
+	}()
+	if separate, err := dsLayout(dir, b.names); err != nil || !separate {
+		return res, fmt.Errorf("%s: laying out the directory: separate=%v, %v", b.describe(), separate, err)
+	}
+	st := &dsState{b: b, dir: dir, now: time.Unix(0, 0), started: map[int]dsEncode{}, asked: map[int]bool{}, broken: map[string]string{}}
+	files := make([]videoFile, len(b.names))
+	for k, name := range b.names {
+		st.paths = append(st.paths, filepath.Join(dir, name))
+		files[k] = videoFile{path: st.paths[k], name: name, selected: b.selected[k]}
+	}
+	cfg := testConfig()
+	cfg.maxConcurrent = b.slots
+	cfg.inPlace = b.inPlace
+	cfg.outputFormat = b.format
+	m := newModel(files)
+	for k := range m.files {
+		m.files[k].selected = b.selected[k] // newModel selects a lone file
+	}
+	m.config = cfg
+	m.videoService = newVideoService(cfg)
+	m.launch = st.launch
+	m.clock = st.clock
+
+	st.note("the user presses enter")
+	m = st.update(m, tea.KeyMsg{Type: tea.KeyEnter})
+	for k, f := range m.files {
+		if f.status == statusError {
+			st.note("fideo refuses %s: its --overwrite destination is shared", dsShow(b.names[k]))
+		}
+	}
+	for step := 0; ; step++ {
+		if step > 50 {
+			return res, fmt.Errorf("%s: the batch did not end\n  %s", b.describe(), strings.Join(st.steps, "\n  "))
+		}
+		if m.showOverwritePrompt {
+			st.prompts++
+			st.now = st.now.Add(promptSettle)
+			named := m.pendingOutputFile
+			if !b.overwrite {
+				st.note("the prompt asks about %s; the user chooses Skip", st.show(named))
+				m = st.update(st.update(m, key("down")), tea.KeyMsg{Type: tea.KeyEnter})
+				continue
+			}
+			at := st.held(named)
+			st.note("the prompt asks about %s (%s); the user chooses Overwrite", st.show(named), st.say(at))
+			if at.kind == "original" {
+				st.asked[at.k] = true
+			}
+			m = st.update(m, tea.KeyMsg{Type: tea.KeyEnter})
+			continue
+		}
+		if len(st.inflight) == 0 {
+			break
+		}
+		e := st.inflight[0]
+		st.inflight = st.inflight[1:]
+		report := st.finish(e)
+		m = st.update(st.update(m, processingStartMsg{idx: e.idx}), report)
+	}
+	if m.processing {
+		return res, fmt.Errorf("%s: no encode is running and the batch is still processing", b.describe())
+	}
+	st.check()
+
+	res = dsResult{b: b, prompts: st.prompts, steps: st.steps, broken: st.broken}
+	if len(st.broken) == 0 {
+		return res, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return res, err
+	}
+	for _, e := range entries {
+		res.disk = append(res.disk, fmt.Sprintf("%s: %s", dsShow(e.Name()), st.what(filepath.Join(dir, e.Name()))))
+	}
+	return res, nil
+}
+
+// check tests the directory once the batch has ended.
+func (st *dsState) check() {
+	for k, name := range st.b.names {
+		at := st.held(st.paths[k])
+		if at.kind == "original" && at.k == k {
+			continue
+		}
+		e, started := st.started[k]
+		switch {
+		case st.b.inPlace && st.b.selected[k]:
+			dest := "it was never started"
+			if started {
+				there := st.held(e.dest)
+				if there.kind == "encode" && there.k == k {
+					continue
+				}
+				dest = fmt.Sprintf("its destination %s is %s", st.show(e.dest), st.say(there))
+			}
+			st.fail("EveryVideoKept", "the video in %s is gone: %s is %s, and %s", dsShow(name), dsShow(name), st.say(at), dest)
+		case !st.asked[k]:
+			st.fail("AskBeforeOverwrite", "%s was there before the batch and is now %s, and no prompt got Overwrite for it", dsShow(name), st.say(at))
+		}
+	}
+}
+
+// dsDirectories returns every directory of one to three of dsNames, each in
+// both row orders.
+func dsDirectories() [][]string {
+	n := len(dsNames)
+	var dirs [][]string
+	both := func(set ...string) {
+		back := slices.Clone(set)
+		slices.Reverse(back)
+		dirs = append(dirs, set, back)
+	}
+	for i := 0; i < n; i++ {
+		dirs = append(dirs, []string{dsNames[i]})
+		for j := i + 1; j < n; j++ {
+			both(dsNames[i], dsNames[j])
+			for k := j + 1; k < n; k++ {
+				both(dsNames[i], dsNames[j], dsNames[k])
+			}
+		}
+	}
+	return dirs
+}
+
+// dsBatches returns every batch over names: each selection, with and without
+// --format mp4, with and without --overwrite, one at a time and all at once.
+// A directory of three has at least two selected: one selected file writes one
+// destination, so a second bystander adds nothing a directory of two lacks.
+// The answer to prompts is left to dsExplore.
+func dsBatches(names []string) []dsBatch {
+	var batches []dsBatch
+	for mask := 1; mask < 1<<len(names); mask++ {
+		selected := make([]bool, len(names))
+		count := 0
+		for k := range names {
+			if selected[k] = mask&(1<<k) != 0; selected[k] {
+				count++
+			}
+		}
+		if len(names) == 3 && count < 2 {
+			continue
+		}
+		for _, format := range []string{"", "mp4"} {
+			for _, inPlace := range []bool{false, true} {
+				batches = append(batches, dsBatch{names: names, selected: selected, format: format, inPlace: inPlace, slots: 1})
+				if count > 1 {
+					batches = append(batches, dsBatch{names: names, selected: selected, format: format, inPlace: inPlace, slots: count})
+				}
+			}
+		}
+	}
+	return batches
+}
+
+type dsOutcome struct {
+	runs     int
+	dirs     int
+	skipped  int // directories the filesystem cannot hold as that many files
+	failures []dsResult
+}
+
+// dsExplore runs every batch, answering Overwrite to every prompt and, where a
+// prompt came up, again answering Skip.
+func dsExplore(t *testing.T) dsOutcome {
+	t.Helper()
+	dirs := dsDirectories()
+	var (
+		out   dsOutcome
+		mu    sync.Mutex
+		next  atomic.Int64
+		wg    sync.WaitGroup
+		fatal error
+	)
+	stop := func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if fatal == nil {
+			fatal = err
+		}
+	}
+	for range runtime.GOMAXPROCS(0) {
+		work := t.TempDir() // one directory per worker, which dsLayout resets
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(dirs) {
+					return
+				}
+				ok, err := dsLayout(work, dirs[i])
+				if err != nil {
+					stop(err)
+					return
+				}
+				mu.Lock()
+				if ok {
+					out.dirs++
+				} else {
+					out.skipped++
+				}
+				mu.Unlock()
+				if !ok {
+					continue
+				}
+				for _, b := range dsBatches(dirs[i]) {
+					for _, overwrite := range []bool{true, false} {
+						b.overwrite = overwrite
+						res, err := dsRun(b, work)
+						if err != nil {
+							stop(err)
+							return
+						}
+						mu.Lock()
+						out.runs++
+						if len(res.broken) > 0 {
+							out.failures = append(out.failures, res)
+						}
+						mu.Unlock()
+						if res.prompts == 0 {
+							break // with no prompt, Skip is the same run
+						}
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	if fatal != nil {
+		t.Fatal(fatal)
+	}
+	sort.Slice(out.failures, func(i, j int) bool {
+		a, b := out.failures[i], out.failures[j]
+		if len(a.b.names) != len(b.b.names) {
+			return len(a.b.names) < len(b.b.names)
+		}
+		if len(a.steps) != len(b.steps) {
+			return len(a.steps) < len(b.steps)
+		}
+		return a.b.key() < b.b.key()
+	})
+	return out
+}
+
+// dsFilesystem says how the filesystem under the test's directory treats names.
+func dsFilesystem(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	cases, err := dsLayout(dir, []string{"a", "A"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forms, err := dsLayout(dir, []string{dsNFC, dsNFD})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kind := map[bool]string{true: "keeps a and A apart", false: "treats a and A as one name"}[cases]
+	return kind + ", and " + map[bool]string{true: "keeps the two Unicode forms of é apart", false: "treats the two Unicode forms of é as one name"}[forms]
+}
+
+// TestDestinationsExplore is what scripts/verify-destinations.sh runs.
+//
+// FIDEO_DEST_RECORD names a file to write the broken batches to, and
+// FIDEO_DEST_BASELINE a file of them to compare with: a property broken in a
+// batch the baseline does not hold is reported as BROKEN-NEW. The mutant run
+// uses both.
+func TestDestinationsExplore(t *testing.T) {
+	began := time.Now()
+	out := dsExplore(t)
+	t.Logf("%d batches over %d directories of 1 to 3 videos in %s; %d directories left out, as this filesystem does not hold their names as separate files",
+		out.runs, out.dirs, time.Since(began).Round(time.Millisecond), out.skipped)
+	t.Logf("this filesystem %s", dsFilesystem(t))
+
+	baseline := map[string]bool{}
+	if file := os.Getenv("FIDEO_DEST_BASELINE"); file != "" {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			baseline[line] = true
+		}
+	}
+	var record []string
+	for _, p := range dsProperties {
+		var first *dsResult
+		count, fresh := 0, 0
+		for i := range out.failures {
+			res := &out.failures[i]
+			if _, hit := res.broken[p.name]; !hit {
+				continue
+			}
+			count++
+			line := p.name + "\t" + res.b.key()
+			record = append(record, line)
+			if !baseline[line] {
+				fresh++
+			}
+			if first == nil {
+				first = res
+			}
+		}
+		if first == nil {
+			continue
+		}
+		if fresh > 0 && len(baseline) > 0 {
+			t.Logf("BROKEN-NEW %s", p.name)
+		}
+		// The same break reads differently with and without --overwrite, so show
+		// the smallest batch of the other kind as well.
+		other := ""
+		for i := range out.failures {
+			res := &out.failures[i]
+			if _, hit := res.broken[p.name]; hit && res.b.inPlace != first.b.inPlace {
+				other = fmt.Sprintf("\n  and %s:\n    found: %s\n    batch: %s\n    left on disk:\n  %s",
+					map[bool]string{true: "with --overwrite", false: "without --overwrite"}[res.b.inPlace],
+					res.broken[p.name], res.b.describe(), strings.ReplaceAll(ipIndented(res.disk), "\n", "\n  "))
+				break
+			}
+		}
+		t.Errorf("BROKEN %s\n  promise: %s\n  harm:    %s\n  found:   %s\n  batch:   %s\n  smallest batch that breaks it (%d steps):\n%s\n  left on disk:\n%s%s\n  batches that break it: %d",
+			p.name, p.promise, p.harm, first.broken[p.name], first.b.describe(), len(first.steps),
+			ipNumbered(first.steps), ipIndented(first.disk), other, count)
+	}
+	for _, res := range out.failures {
+		for name := range res.broken {
+			if !slices.ContainsFunc(dsProperties, func(p dsProperty) bool { return p.name == name }) {
+				t.Fatalf("BROKEN %s, which dsProperties does not describe", name)
+			}
+		}
+	}
+	if file := os.Getenv("FIDEO_DEST_RECORD"); file != "" {
+		if err := os.WriteFile(file, []byte(strings.Join(record, "\n")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

@@ -1,0 +1,104 @@
+//go:build formal
+
+package fideo
+
+// The mutant run shows that each property in ipProperties can fail. Every
+// mutant is a small break of encode.go: a removed cleanup, a reordered step, a
+// wrong path. It is applied to the copy of encode.go that ipChild compiles, so
+// the working tree is never touched. The in-place runs must then report the
+// property broken in a scenario where the code as it stands does not break it.
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"testing"
+)
+
+type ipMutant struct {
+	name   string
+	breaks string // the property that must be reported broken
+	old    string // must occur exactly once in encode.go
+	new    string
+}
+
+const ipRenameStep = "\tif err := os.Rename(tmp, dest); err != nil {\n\t\t_ = os.Remove(tmp)\n\t\treturn \"\", fmt.Errorf(\"failed to replace original: %w\", err)\n\t}"
+
+const ipFailedEncodeCleanup = "\t\t\t_ = os.Remove(output)\n\t\t\tvs.send(errorMsg{idx: idx, err: errors.New(errMsg)})"
+
+var ipMutants = []ipMutant{
+	{name: "finishInPlace drops the source before the re-encode is in place", breaks: "VideoSurvives",
+		old: ipRenameStep,
+		new: "\tif dest != src {\n\t\t_ = os.Remove(src)\n\t}\n" + ipRenameStep},
+	{name: "a failed encode removes the source, not the scratch file", breaks: "VideoSurvives",
+		old: ipFailedEncodeCleanup,
+		new: strings.Replace(ipFailedEncodeCleanup, "os.Remove(output)", "os.Remove(path)", 1)},
+	{name: "createScratch writes through whatever is at the scratch path", breaks: "BystandersUntouched",
+		old: "\tif err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {\n\t\treturn err\n\t}\n\tf, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)",
+		new: "\t_ = fs.ErrNotExist\n\tf, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE, 0o600)"},
+	{name: "a failed encode removes the destination, not the scratch file", breaks: "BystandersUntouched",
+		old: ipFailedEncodeCleanup,
+		new: strings.Replace(ipFailedEncodeCleanup, "os.Remove(output)", "os.Remove(finalDest)", 1)},
+	{name: "a cancelled encode leaves its scratch file", breaks: "NoStrayOutput",
+		old: "\t\t\tif ctx.Err() != nil {\n\t\t\t\t_ = os.Remove(output)\n\t\t\t\tvs.send(cancelMsg{idx: idx})\n\t\t\t\treturn\n\t\t\t}",
+		new: "\t\t\tif ctx.Err() != nil {\n\t\t\t\tvs.send(cancelMsg{idx: idx})\n\t\t\t\treturn\n\t\t\t}"},
+	{name: "the scratch file is named like a video", breaks: "NoStrayOutput",
+		old: "return filepath.Join(dir, \".\"+stem+\".\"+srcTag+tempOutputMarker+ext)",
+		new: "return filepath.Join(dir, stem+\"-\"+srcTag+\"-new\"+ext)"},
+	{name: "createScratch makes the scratch file world-readable", breaks: "NotWiderThanSource",
+		old: "os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)",
+		new: "os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)"},
+	{name: "copyFileAttrs does not restore the source's mode", breaks: "NotWiderThanSource",
+		old: "\tif err := os.Chmod(dst, si.Mode().Perm()); err != nil {\n\t\treturn err\n\t}\n",
+		new: ""},
+	{name: "an encode that could not be swapped in is reported done", breaks: "ReportMatchesDisk",
+		old: ipRenameStep,
+		new: strings.Replace(ipRenameStep, "return \"\", fmt.Errorf(\"failed to replace original: %w\", err)", "return \"\", nil", 1)},
+}
+
+// TestInPlaceMutants needs FIDEO_INPLACE_MUTANTS=1 (scripts/verify-inplace.sh
+// mutants): it compiles the package once per mutant.
+func TestInPlaceMutants(t *testing.T) {
+	if os.Getenv("FIDEO_INPLACE_MUTANTS") == "" {
+		t.Skip("run scripts/verify-inplace.sh mutants")
+	}
+	for _, p := range ipProperties {
+		covered := false
+		for _, mu := range ipMutants {
+			covered = covered || mu.breaks == p.name
+		}
+		if !covered {
+			t.Errorf("no mutant shows %s failing", p.name)
+		}
+	}
+	// A scenario in which the code as it stands already breaks a property is an
+	// open finding: there a mutant shows nothing more.
+	_, open := ipChild(t, nil)
+	for _, mu := range ipMutants {
+		t.Run(mu.name, func(t *testing.T) {
+			t.Parallel()
+			_, broken := ipChild(t, func(src string) (string, error) {
+				if n := strings.Count(src, mu.old); n != 1 {
+					return "", fmt.Errorf("encode.go holds the code this mutant changes %d times, want once: the code moved on, so rewrite the mutant to break it as it is now\n%s", n, mu.old)
+				}
+				return strings.Replace(src, mu.old, mu.new, 1), nil
+			})
+			var fresh []string
+			for scenario := range broken[mu.breaks] {
+				if !open[mu.breaks][scenario] {
+					fresh = append(fresh, scenario)
+				}
+			}
+			sort.Strings(fresh)
+			switch {
+			case len(fresh) > 0:
+				t.Logf("caught: %s, in: %s", mu.breaks, strings.Join(fresh, "; "))
+			case len(broken[mu.breaks]) > 0:
+				t.Logf("NOT SHOWN: %s breaks only where the code as it stands already breaks it (an open finding), so this mutant proves nothing yet", mu.breaks)
+			default:
+				t.Errorf("SURVIVED: the in-place runs did not report %s", mu.breaks)
+			}
+		})
+	}
+}

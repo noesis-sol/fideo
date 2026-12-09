@@ -170,16 +170,20 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   `tui_cancel_e2e_test.go` stops an encode mid-way with `c` or a signal and
   checks the cleanup: no partial output, no ffmpeg child, terminal restored.
 
-- **Exhaustive batch check** — `scripts/verify-batch.sh`. Behind the `formal`
-  build tag, so the default `go test` does not run it. `batch_explore_test.go`
-  drives the real `model.Update` through every order of key presses, worker
-  messages and the prompt's settle delay passing in a few small batches, with a
-  stand-in worker plugged in through `model.launch`, and checks each state: one
-  encode per file, at most `maxConcurrent`, every encode stoppable, no overwrite
-  the user was not asked about, never stuck. `scripts/verify-batch.sh mutants`
-  shows each property can fail. `scripts/check-full.sh` runs the check. Run it
-  after any change to the batch handlers; the `verify-batch-state-machine` skill
-  says how to read and update it.
+- **Exhaustive batch check** — `scripts/verify-batch.sh`, behind the `formal`
+  build tag and run by `scripts/check-full.sh`. Run it after any change to the
+  batch handlers. The `verify-batch-state-machine` skill has the details.
+
+- **Exhaustive `--overwrite` check** — `scripts/verify-inplace.sh`, behind the
+  `formal` build tag. Run it after any change to the in-place replacement in
+  encode.go. The `verify-in-place-replace` skill has the details, including the
+  finding it fails on today.
+
+- **Exhaustive output-name check** — `scripts/verify-destinations.sh`, behind the
+  `formal` build tag. Run it after any change to how output paths are chosen or
+  compared. Its result depends on the host filesystem. The
+  `verify-output-destinations` skill has the details, including the finding it
+  fails on today on macOS.
 
 - **Local Linux reproduction** — `docker build -f Dockerfile.test -t fideo-test .`
   then `docker run --rm fideo-test`. Runs vet + unit + integration on Linux with

@@ -39,10 +39,10 @@ Each state is checked against these properties (`exProperties` in the test file)
 
 ## Does your change touch it?
 
-Sync commit: `0ed7c87`, plus the fix for `fideo-9ry`, which was not yet committed when this was written. That fix adds `promptSettle`, `model.clock` and `model.promptRaisedAt`, and removes `overwriteConfirmMsg` and `overwriteSkipMsg`. The check was last confirmed to describe the code in that state. Once the fix is committed, replace `0ed7c87` here and in the command below with its commit.
+Sync commit: `6caba65`. The check was last confirmed to describe the code at this commit.
 
 ```bash
-git diff 0ed7c87 -- internal/fideo/handlers.go internal/fideo/model.go internal/fideo/encode.go internal/fideo/app.go
+git diff 6caba65 -- internal/fideo/handlers.go internal/fideo/model.go internal/fideo/encode.go internal/fideo/app.go
 ```
 
 Run the check when that diff touches any of these:
@@ -68,8 +68,8 @@ A failure prints one block per broken property:
 BROKEN AskBeforeOverwrite
   promise: ...
   harm:    ...
-  found:   b.mp4 started over the existing out_b.mp4, which the user never chose to overwrite
-  shortest way there (6 steps):
+  found:   a.mp4 started over the existing out_a.mp4 without an Overwrite answer to a prompt the user had time to read
+  shortest way there (3 steps):
       start: idle | [ ] a.mp4 pending, [ ] b.mp4 pending
    1. the user presses a on the picker
       now: ...
@@ -117,7 +117,9 @@ The result holds for the scenarios in `exScenarios`, not for every batch:
 
 It does not cover:
 
-- ffmpeg, ffprobe, and what `finishInPlace` does on disk, such as a crash between its rename and its remove.
+- ffmpeg and ffprobe.
+- What `finishInPlace` does on disk, such as a crash between its rename and its remove. That is `verify-in-place-replace`.
+- Which names the filesystem treats as one file. Existing outputs here are a fixed list. That is `verify-output-destinations`.
 - A worker that never answers. `NeverStuck` is about states with no worker left, not about slow ones.
 - Larger batches. A bug that needs 4 rows or 3 slots is out of reach.
 - `autoStartMsg`. It calls `startProcessing`, the same as enter on the picker.
