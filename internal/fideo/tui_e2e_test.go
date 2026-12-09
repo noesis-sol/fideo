@@ -71,6 +71,54 @@ func TestTUIEndToEnd(t *testing.T) {
 		checkOutput(t, filepath.Join(dir, "out_b.mp4"))
 	})
 
+	// fideo-9ry: enter starts a batch and answers the overwrite prompt, so a
+	// second enter typed in the same breath must not answer a prompt that has
+	// only just been raised. Both enters go in one write, as a double tap or a
+	// slow connection delivers them.
+	t.Run("a double enter answers only a prompt that was on screen", func(t *testing.T) {
+		dir := t.TempDir()
+		for _, name := range []string{"a.mp4", "b.mp4"} {
+			copyClip(t, clip, filepath.Join(dir, name))
+		}
+		const kept = "an earlier output"
+		for _, name := range []string{"out_a.mp4", "out_b.mp4"} {
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(kept), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		intact := func(name string) bool {
+			got, err := os.ReadFile(filepath.Join(dir, name))
+			return err == nil && string(got) == kept
+		}
+
+		app := startTUI(t, bin, dir, "a.mp4", "b.mp4")
+		app.waitFor("enter start")
+		app.send("\r\r") // the first starts the batch; the second meets the prompt for out_a.mp4
+		app.waitFor("File Already Exists")
+		time.Sleep(2 * promptSettle)
+		if !intact("out_a.mp4") {
+			t.Fatal("out_a.mp4 was overwritten by the enter that started the batch")
+		}
+
+		app.send("\r\r") // the first overwrites out_a.mp4; the second meets the prompt for out_b.mp4
+		app.waitFor("out_b.mp4")
+		time.Sleep(2 * promptSettle)
+		if !intact("out_b.mp4") {
+			t.Fatal("out_b.mp4 was overwritten by the enter that answered the prompt for out_a.mp4")
+		}
+
+		app.send("j") // Skip this file
+		app.send("\r")
+		app.waitFor("All done!")
+		app.send("q")
+		app.waitExit(0)
+
+		if !intact("out_b.mp4") {
+			t.Error("out_b.mp4 was skipped, so it should be as it was")
+		}
+		checkOutput(t, filepath.Join(dir, "out_a.mp4"))
+	})
+
 	t.Run("q quits the picker", func(t *testing.T) {
 		dir := t.TempDir()
 		for _, name := range []string{"a.mp4", "b.mp4"} {

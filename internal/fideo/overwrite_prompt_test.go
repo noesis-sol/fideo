@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -23,9 +24,28 @@ func (l *ctxLauncher) launch(_ model, idx int, ctx context.Context, _ context.Ca
 	return func() tea.Msg { return nil }
 }
 
+// handClock is a model.clock a test moves by hand.
+type handClock struct{ at time.Time }
+
+func (c *handClock) now() time.Time { return c.at }
+
+// settle lets promptSettle pass, so the prompt that is up takes enter.
+func (c *handClock) settle() { c.at = c.at.Add(promptSettle) }
+
+// patientClock is a model.clock on which promptSettle passes between any two
+// readings, as if the user read every prompt before answering it.
+func patientClock() func() time.Time {
+	c := &handClock{at: time.Unix(0, 0)}
+	return func() time.Time {
+		c.settle()
+		return c.at
+	}
+}
+
 // promptModel is a fresh picker over the named files in a temp directory, all
 // selected, with maxConcurrent slots. Each file in clobbered already has its
-// out_ output on disk, so starting it raises the overwrite prompt.
+// out_ output on disk, so starting it raises the overwrite prompt. Its clock is
+// a patientClock, so enter answers a prompt at once.
 func promptModel(t *testing.T, maxConcurrent int, names []string, clobbered ...int) (model, *ctxLauncher) {
 	t.Helper()
 	dir := t.TempDir()
@@ -42,6 +62,7 @@ func promptModel(t *testing.T, maxConcurrent int, names []string, clobbered ...i
 	m.config.maxConcurrent = maxConcurrent
 	l := &ctxLauncher{ctxs: make(map[int]context.Context)}
 	m.launch = l.launch
+	m.clock = patientClock()
 	return m, l
 }
 
@@ -57,15 +78,11 @@ func raisePrompt(t *testing.T, m model) (model, tea.Cmd) {
 }
 
 // choose moves the prompt's cursor to option (0 Overwrite, 1 Skip, 2 Cancel
-// all), presses enter, and feeds back the message the prompt's cmd emits.
+// all) and presses enter.
 func choose(t *testing.T, m model, option int) (model, tea.Cmd) {
 	t.Helper()
 	m.overwriteCursor = option
-	m, cmd := m.dispatch(key("enter"))
-	if cmd == nil {
-		return m, nil
-	}
-	return m.dispatch(cmd())
+	return m.dispatch(key("enter"))
 }
 
 func TestExistingOutputRaisesPrompt(t *testing.T) {
@@ -127,21 +144,9 @@ func TestOverwriteStartsConfirmedFile(t *testing.T) {
 	m, _ = raisePrompt(t, m)
 
 	m, cmd := m.dispatch(key("enter"))
-	if cmd == nil {
-		t.Fatal("enter on Overwrite should return a cmd")
-	}
-	msg := cmd()
-	if _, ok := msg.(overwriteConfirmMsg); !ok {
-		t.Fatalf("enter on Overwrite emitted %T, want overwriteConfirmMsg", msg)
-	}
-	if len(l.started) != 0 {
-		t.Fatal("the file starts on overwriteConfirmMsg, not on the key")
-	}
-
-	m, cmd = m.dispatch(msg)
 
 	if m.showOverwritePrompt {
-		t.Error("prompt should be dismissed")
+		t.Error("prompt should be dismissed by the key itself, so no later key can answer it again")
 	}
 	if !m.processing {
 		t.Error("batch should be processing once the confirmed file starts")
@@ -154,6 +159,82 @@ func TestOverwriteStartsConfirmedFile(t *testing.T) {
 	}
 	if m.files[1].status != statusPending || !m.files[1].selected {
 		t.Error("b should stay queued for the next free slot")
+	}
+}
+
+// TestEnterWaitsForPromptToSettle guards fideo-9ry: enter both starts a batch
+// and answers the prompt, so an enter typed before a freshly raised prompt
+// could be read must not answer it.
+func TestEnterWaitsForPromptToSettle(t *testing.T) {
+	tests := []struct {
+		name   string
+		option int
+	}{
+		{"Overwrite", 0}, {"Skip", 1}, {"Cancel all", 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m, l := promptModel(t, 1, []string{"a.mp4", "b.mp4"}, 0)
+			clock := &handClock{at: time.Unix(0, 0)}
+			m.clock = clock.now
+			m, _ = raisePrompt(t, m)
+			m.overwriteCursor = tt.option
+
+			clock.at = clock.at.Add(promptSettle - time.Millisecond)
+			m, cmd := m.dispatch(key("enter"))
+			if cmd != nil || len(l.started) != 0 || !m.showOverwritePrompt || !m.files[0].selected || m.userCancelled {
+				t.Fatalf("enter %v after the prompt went up answered it: launched %v, prompt shown %v",
+					promptSettle-time.Millisecond, l.started, m.showOverwritePrompt)
+			}
+
+			clock.at = clock.at.Add(time.Millisecond)
+			m, _ = m.dispatch(key("enter"))
+			if m.showOverwritePrompt {
+				t.Errorf("enter %v after the prompt went up should answer it", promptSettle)
+			}
+		})
+	}
+}
+
+// TestSecondEnterDoesNotAnswerNextPrompt is the double tap of fideo-9ry: the
+// first enter overwrites a's output and raises the prompt for b's; the second,
+// typed in the same breath, must leave that prompt up and b's output alone.
+func TestSecondEnterDoesNotAnswerNextPrompt(t *testing.T) {
+	m, l := promptModel(t, 2, []string{"a.mp4", "b.mp4"}, 0, 1)
+	clock := &handClock{at: time.Unix(0, 0)}
+	m.clock = clock.now
+	m, _ = raisePrompt(t, m)
+	clock.settle()
+
+	m, _ = m.dispatch(key("enter"))
+	m, _ = m.dispatch(key("enter"))
+
+	if len(l.started) != 1 || l.started[0] != 0 {
+		t.Fatalf("launched %v, want [0]: b's output exists and nobody chose to overwrite it", l.started)
+	}
+	if !m.showOverwritePrompt || m.currentIdx != 1 || m.pendingOutputFile != getOutputPath(m.files[1].path, "") {
+		t.Errorf("the prompt for b's output should still be up: shown %v currentIdx %d file %q",
+			m.showOverwritePrompt, m.currentIdx, m.pendingOutputFile)
+	}
+
+	clock.settle()
+	m, _ = m.dispatch(key("enter"))
+	if len(l.started) != 2 || l.started[1] != 1 {
+		t.Errorf("launched %v, want [0 1]: once the prompt has settled, enter overwrites b's output", l.started)
+	}
+}
+
+// TestCursorMovesBeforePromptSettles: only enter is held back. A dropped
+// "down" would leave the cursor on Overwrite for the enter that follows.
+func TestCursorMovesBeforePromptSettles(t *testing.T) {
+	m, _ := promptModel(t, 1, []string{"a.mp4"}, 0)
+	m.clock = (&handClock{at: time.Unix(0, 0)}).now
+	m, _ = raisePrompt(t, m)
+
+	m, _ = m.dispatch(key("down"))
+
+	if m.overwriteCursor != 1 {
+		t.Errorf("overwriteCursor = %d, want 1 (Skip)", m.overwriteCursor)
 	}
 }
 
@@ -175,17 +256,7 @@ func TestSkipDeselectsAndStartsNext(t *testing.T) {
 	m, l := promptModel(t, 1, []string{"a.mp4", "b.mp4"}, 0)
 	m, _ = raisePrompt(t, m)
 
-	m.overwriteCursor = 1
-	m, cmd := m.dispatch(key("enter"))
-	if cmd == nil {
-		t.Fatal("enter on Skip should return a cmd")
-	}
-	msg := cmd()
-	if _, ok := msg.(overwriteSkipMsg); !ok {
-		t.Fatalf("enter on Skip emitted %T, want overwriteSkipMsg", msg)
-	}
-
-	m, cmd = m.dispatch(msg)
+	m, cmd := choose(t, m, 1)
 
 	a := m.files[0]
 	if a.selected || a.outPath != "" {

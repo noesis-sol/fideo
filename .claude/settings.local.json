@@ -11,5 +11,8 @@
       "Bash(ffmpeg -hide_banner -f lavfi -i \"testsrc=duration=1:size=640x360\" -vf \"scale=-2:'min\\(1080,ih\\)'\" -frames:v 1 -f null -)",
       "Bash(go vet *)"
     ]
+  },
+  "enabledPlugins": {
+    "engineering@anthropic-plugin-directory": true
   }
 }

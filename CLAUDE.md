@@ -41,7 +41,11 @@ Fideo is a terminal user interface (TUI) application for compressing video files
   result instead of writing an `out_`-prefixed copy
 - A lone video named on the command line starts at once; one found by scanning
   a directory or matching a pattern is pre-selected but waits for enter
-- Overwrite prompt (overwrite / skip / cancel) with collision-safe output naming
+- Overwrite prompt (overwrite / skip / cancel) with collision-safe output naming.
+  Enter answers it only once it has been up for `promptSettle` (400ms): enter
+  also starts a batch and answers the previous prompt, so a double-tapped enter
+  would otherwise overwrite a file whose prompt was never read. The answer is
+  applied on the key press itself, which closes the prompt in the same step
 - `--version` prints the version Go stamps from git at build time (the tag at a
   tagged commit, a pseudo-version past it, `+dirty` with uncommitted changes;
   `versionString` in version.go), so a release needs no `-ldflags` step
@@ -144,6 +148,8 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   without a Bubble Tea program.
   `startFile` launches workers through `model.launch` (nil means `processFile`),
   so the batch handlers are driven with a fake launcher that starts nothing.
+  The overwrite prompt's settle delay reads `model.clock` (nil means `time.Now`),
+  so a test moves a `handClock` by hand instead of sleeping.
   The missing-ffmpeg dialog copies through a `clipboard` value (OS, PATH lookup,
   command constructor; `systemClipboard()` in production), so the tool chosen per
   OS is tested and a stand-in process takes the text instead of the real clipboard.
@@ -158,9 +164,22 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   than skips when that encoder isn't the one chosen.
   `tui_e2e_test.go` builds `./cmd/fideo` and drives the TUI in a fixed-size
   pseudo-terminal (`github.com/creack/pty`): it waits on drawn text with a
-  deadline, types keys, and checks the `out_` files and the exit code.
+  deadline, types keys, and checks the `out_` files and the exit code. It also
+  sends a double enter at the overwrite prompt and checks that the next file's
+  existing output is left alone.
   `tui_cancel_e2e_test.go` stops an encode mid-way with `c` or a signal and
   checks the cleanup: no partial output, no ffmpeg child, terminal restored.
+
+- **Exhaustive batch check** — `scripts/verify-batch.sh`. Behind the `formal`
+  build tag, so the default `go test` does not run it. `batch_explore_test.go`
+  drives the real `model.Update` through every order of key presses, worker
+  messages and the prompt's settle delay passing in a few small batches, with a
+  stand-in worker plugged in through `model.launch`, and checks each state: one
+  encode per file, at most `maxConcurrent`, every encode stoppable, no overwrite
+  the user was not asked about, never stuck. `scripts/verify-batch.sh mutants`
+  shows each property can fail. `scripts/check-full.sh` runs the check. Run it
+  after any change to the batch handlers; the `verify-batch-state-machine` skill
+  says how to read and update it.
 
 - **Local Linux reproduction** — `docker build -f Dockerfile.test -t fideo-test .`
   then `docker run --rm fideo-test`. Runs vet + unit + integration on Linux with

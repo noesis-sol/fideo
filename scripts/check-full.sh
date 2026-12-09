@@ -13,3 +13,7 @@ scripts/check-fast.sh
 # unit + integration tests, from .github/workflows/ci.yml:54
 printf '%s\n' 'SUITE: unit + integration tests'
 go test -tags=integration ./...
+
+# every order of keys and worker messages through the batch handlers
+printf '%s\n' 'SUITE: exhaustive batch check'
+scripts/verify-batch.sh

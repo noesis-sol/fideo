@@ -5,9 +5,19 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
+
+// promptSettle is how long the overwrite prompt must have been up before enter
+// answers it. Enter is also what starts a batch and what answers the previous
+// prompt, so a second enter typed in the same breath (a double tap, key repeat,
+// keystrokes batched by a slow connection) would otherwise land on a prompt
+// that was raised a moment ago and has not been read, or even drawn, and
+// overwrite a file the user was never asked about. Moving the prompt's cursor
+// is not held back: a dropped "down" would leave the cursor on Overwrite.
+const promptSettle = 400 * time.Millisecond
 
 // startFile creates the per-file cancel context, registers it in m.cancels so
 // the UI can abort the encode, and returns the launch cmd. Registering here
@@ -86,6 +96,7 @@ func (m model) fillSlots(skipIdx int, cmds []tea.Cmd) (model, []tea.Cmd) {
 				m.overwriteCursor = 0
 				m.pendingOutputFile = m.files[i].outPath
 				m.currentIdx = i
+				m.promptRaisedAt = m.now()
 			}
 			// Don't start later files while a prompt is pending — otherwise a
 			// trailing file can steal the slot the just-confirmed file needs
@@ -518,11 +529,16 @@ func (m model) handleOverwritePromptKey(msg tea.KeyMsg) (model, tea.Cmd) {
 			m.overwriteCursor++
 		}
 	case "enter":
+		if m.now().Sub(m.promptRaisedAt) < promptSettle {
+			return m, nil // typed before this prompt could be read
+		}
+		// The answer is applied here, on the key: the prompt closes in the same
+		// step, so no later key can answer it again and no answer can outlive it.
 		switch m.overwriteCursor {
 		case 0: // Overwrite
-			return m, func() tea.Msg { return overwriteConfirmMsg{} }
+			return m.handleOverwriteConfirm()
 		case 1: // Skip
-			return m, func() tea.Msg { return overwriteSkipMsg{} }
+			return m.handleOverwriteSkip()
 		case 2: // Cancel all
 			return m.cancelAll(), nil
 		}

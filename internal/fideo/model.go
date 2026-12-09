@@ -2,6 +2,7 @@ package fideo
 
 import (
 	"context"
+	"time"
 
 	"github.com/charmbracelet/bubbles/progress"
 	"github.com/charmbracelet/bubbles/spinner"
@@ -33,7 +34,8 @@ type model struct {
 	showOverwritePrompt bool
 	overwriteCursor     int
 	pendingOutputFile   string
-	currentIdx          int // file awaiting the overwrite decision
+	currentIdx          int       // file awaiting the overwrite decision
+	promptRaisedAt      time.Time // when the prompt for currentIdx went up (see promptSettle)
 
 	// Shared components and configuration.
 	progressBar  progress.Model
@@ -45,7 +47,17 @@ type model struct {
 	// registered. nil means processFile; a test sets a fake so the batch handlers
 	// can be driven without probing or encoding anything.
 	launch func(m model, idx int, ctx context.Context, cancel context.CancelFunc, jobs int) tea.Cmd
-	err    error
+	// clock tells the time for promptSettle. nil means time.Now; a test sets one
+	// it moves by hand.
+	clock func() time.Time
+	err   error
+}
+
+func (m model) now() time.Time {
+	if m.clock == nil {
+		return time.Now()
+	}
+	return m.clock()
 }
 
 type progressMsg struct {
@@ -77,8 +89,6 @@ type outputInfoMsg struct {
 }
 type autoStartMsg struct{}
 type cancelMsg struct{ idx int }
-type overwriteConfirmMsg struct{}
-type overwriteSkipMsg struct{}
 
 func initialModel(path string) model {
 	files := findVideos(path)
@@ -145,12 +155,6 @@ func (m model) dispatch(msg tea.Msg) (model, tea.Cmd) {
 	case autoStartMsg:
 		cmd := m.startProcessing()
 		return m, cmd
-
-	case overwriteConfirmMsg:
-		return m.handleOverwriteConfirm()
-
-	case overwriteSkipMsg:
-		return m.handleOverwriteSkip()
 
 	case tea.KeyMsg:
 		return m.handleKeyPress(msg)

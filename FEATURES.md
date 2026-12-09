@@ -274,7 +274,9 @@ the TUI in a pseudo-terminal (`github.com/creack/pty`, a test-only dependency).
   `out_` file, or an in-place `--format` conversion onto another file).
   Code: `fillSlots`, `handleOverwritePromptKey`, `handleOverwriteConfirm`,
   `handleOverwriteSkip`, `cancelAll` in `handlers.go`;
-  `renderOverwriteDialog` in `view.go`.
+  `renderOverwriteDialog` in `view.go`. Enter answers the prompt only once it
+  has been up for `promptSettle`, read from `model.clock`, and the answer is
+  applied on the key press (fideo-9ry).
 - **Tests** (unit): `fixes_test.go` `TestFillSlotsPromptsOnDistinctInPlaceDest`
   (the in-place case only); `cancel_all_test.go`
   `TestCancelAllWithNothingInFlight`, `TestCancelAllWaitsForLaunchingWorker`
@@ -282,11 +284,18 @@ the TUI in a pseudo-terminal (`github.com/creack/pty`, a test-only dependency).
   "All done!"); `overwrite_prompt_test.go` (existing `out_` files in a temp
   dir, a fake launcher in `model.launch`): `TestExistingOutputRaisesPrompt`,
   `TestPromptCursorMovesAndClamps`, `TestOverwriteStartsConfirmedFile`,
+  `TestEnterWaitsForPromptToSettle`, `TestSecondEnterDoesNotAnswerNextPrompt`,
+  `TestCursorMovesBeforePromptSettles`,
   `TestOverwriteFillsRemainingSlots`, `TestSkipDeselectsAndStartsNext`,
   `TestSkipLastFileSettlesBatch`, `TestSkipWaitsForInFlightSibling`,
   `TestCancelAllDropsQueue`, `TestCtrlCOnPromptCancelsAndQuits`,
   `TestPromptSwallowsOtherKeys`; `view_text_test.go` `TestOverwriteDialogText`
   (`renderOverwriteDialog`).
+- **Tests** (integration, the built binary in a pty): `tui_e2e_test.go`
+  `TestTUIEndToEnd` "a double enter answers only a prompt that was on screen".
+- **Tests** (exhaustive, `formal` tag): `batch_explore_test.go`
+  `TestBatchExplore`, property `AskBeforeOverwrite`; run with
+  `scripts/verify-batch.sh`.
 
 - **Tickets**: fideo-atq.16.
 
