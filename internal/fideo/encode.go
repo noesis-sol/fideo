@@ -162,11 +162,10 @@ func finishInPlace(tmp, dest, src string) (note string, err error) {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("failed to replace original: %w", err)
 	}
-	// sameFile, not a string compare: dest and src can be one physical file
-	// under different spellings (a case-insensitive filesystem), and removing
-	// src there would delete the file just written. Only drop the source when it
-	// is a genuinely distinct file.
-	if !sameFile(dest, src) {
+	// Asked after the rename, of the filesystem: dest and src can be one file
+	// under two spellings, and then src is the re-encode just written. A lookup
+	// that fails leaves src in place, as a duplicate at worst.
+	if distinctFiles(dest, src) {
 		_ = os.Remove(src)
 	}
 	return "", nil
@@ -190,17 +189,27 @@ func copyFileAttrs(src, dst string) error {
 	return nil
 }
 
-// pathExists reports whether a file or directory exists at p.
+// pathExists reports whether a file or directory is known to exist at p. False
+// also means "could not tell", so it must not be negated to mean "absent": use
+// mayExist for that.
 func pathExists(p string) bool {
 	_, err := os.Stat(p)
 	return err == nil
 }
 
-// sameFile reports whether a and b name the same existing file. It asks the
-// filesystem (os.SameFile) rather than comparing spellings: paths that differ
-// only in case are one file on macOS/Windows but two on a case-sensitive
+// mayExist reports whether something may be at p: only a lookup that says it
+// does not exist rules it out. A dangling symlink is still an entry there.
+func mayExist(p string) bool {
+	_, err := os.Lstat(p)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+// sameFile reports whether a and b are known to name the same existing file. It
+// asks the filesystem (os.SameFile) rather than comparing spellings: paths that
+// differ only in case are one file on macOS/Windows but two on a case-sensitive
 // filesystem (the Linux default), so no string comparison is right on both.
-// A path that does not exist is never the same file as anything.
+// False also means "could not tell", so it must not be negated to mean
+// "different": use distinctFiles for that.
 func sameFile(a, b string) bool {
 	ai, err := os.Stat(a)
 	if err != nil {
@@ -211,6 +220,20 @@ func sameFile(a, b string) bool {
 		return false
 	}
 	return os.SameFile(ai, bi)
+}
+
+// distinctFiles reports whether a and b are known to name two separate existing
+// files. It is false when either cannot be looked up.
+func distinctFiles(a, b string) bool {
+	ai, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Stat(b)
+	if err != nil {
+		return false
+	}
+	return !os.SameFile(ai, bi)
 }
 
 // resolveOutputPath returns the output path for file idx, disambiguated so that

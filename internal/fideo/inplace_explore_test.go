@@ -187,6 +187,13 @@ func (ipShim) Stat(name string) (os.FileInfo, error) {
 	return os.Stat(name)
 }
 
+func (ipShim) Lstat(name string) (os.FileInfo, error) {
+	if err := ipBefore(name, fmt.Sprintf("os.Lstat(%s)", filepath.Base(name))); err != nil {
+		return nil, err
+	}
+	return os.Lstat(name)
+}
+
 func (ipShim) Chmod(name string, mode os.FileMode) error {
 	if err := ipBefore(name, fmt.Sprintf("os.Chmod(%s, %04o)", filepath.Base(name), mode)); err != nil {
 		return err
@@ -218,7 +225,7 @@ func (ipShim) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error
 var ipOSCall = regexp.MustCompile(`\bos\.([A-Z]\w*)\(`)
 
 // ipIntercepted are the os calls ipShim has a method for.
-var ipIntercepted = map[string]bool{"Remove": true, "Rename": true, "Stat": true, "Chmod": true, "Chtimes": true, "OpenFile": true}
+var ipIntercepted = map[string]bool{"Remove": true, "Rename": true, "Stat": true, "Lstat": true, "Chmod": true, "Chtimes": true, "OpenFile": true}
 
 // ipReadOnly are the os calls in encode.go that the runs leave alone: SameFile
 // compares two results of Stat, and ReadFile reads /sys for --hw.

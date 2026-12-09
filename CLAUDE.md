@@ -175,9 +175,9 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   batch handlers. The `verify-batch-state-machine` skill has the details.
 
 - **Exhaustive `--overwrite` check** — `scripts/verify-inplace.sh`, behind the
-  `formal` build tag. Run it after any change to the in-place replacement in
-  encode.go. The `verify-in-place-replace` skill has the details, including the
-  finding it fails on today.
+  `formal` build tag and run by `scripts/check-full.sh`. Run it after any change
+  to the in-place replacement in encode.go. The `verify-in-place-replace` skill
+  has the details.
 
 - **Exhaustive output-name check** — `scripts/verify-destinations.sh`, behind the
   `formal` build tag. Run it after any change to how output paths are chosen or
@@ -243,7 +243,11 @@ encode.go (`ffmpegArgs` / `profileFor`).
   whose extension already names the format in another case, e.g. `CLIP.MP4` under
   `--format mp4`, keeps its spelling, so it is replaced rather than duplicated on a
   case-sensitive filesystem). Whether a destination *is* the source is asked of the
-  filesystem (`sameFile` / `os.SameFile`), never decided by comparing spellings. The collision
+  filesystem (`sameFile` / `os.SameFile`), never decided by comparing spellings.
+  A lookup that fails is never taken as an answer: after the swap the source is
+  removed only when it is known to be a separate file (`distinctFiles`), and a
+  destination that cannot be looked up, or is a dangling symlink, gets the
+  prompt like any existing file (`mayExist`). The collision
   prompt is skipped when the destination *is* the source (the consented case), but
   an in-place `--format` conversion onto a *different*, pre-existing file still
   prompts before clobbering it. Two selected sources that would map to the same

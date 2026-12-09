@@ -17,3 +17,7 @@ go test -tags=integration ./...
 # every order of keys and worker messages through the batch handlers
 printf '%s\n' 'SUITE: exhaustive batch check'
 scripts/verify-batch.sh
+
+# the real --overwrite worker, killed before and failing at every file operation
+printf '%s\n' 'SUITE: exhaustive --overwrite check'
+scripts/verify-inplace.sh

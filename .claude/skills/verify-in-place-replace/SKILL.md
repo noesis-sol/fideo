@@ -16,7 +16,7 @@ scripts/verify-inplace.sh mutants    # shows each property can still fail, about
 
 Both need Go and `/bin/sh`. Neither runs ffmpeg, and neither changes the working tree. The check is skipped on Windows, where the stand-ins for ffmpeg cannot run.
 
-`scripts/check-full.sh` does not run it yet: it fails on the open finding below. Add it there once the finding is fixed.
+`scripts/check-full.sh` runs the check too.
 
 The mutant run prints one line per mutant. `caught` is the good result. `SURVIVED` means the check no longer notices that break. `NOT SHOWN` means the property breaks only in scenarios where the code as it stands already breaks it, so the mutant proves nothing until that is fixed.
 
@@ -41,7 +41,7 @@ After each run it looks at the directory and at what the worker reported.
 
 ### How the real code is run
 
-No function is copied. The inner test compiles `encode.go` through `go test -overlay`, with one mechanical change made by `ipInstrument`: each call to `os.Remove`, `os.Rename`, `os.Stat`, `os.Chmod`, `os.Chtimes` and `os.OpenFile` becomes a call to `ipfs`, which counts it, can stop the run or fail it, and otherwise passes it to `os`. The working tree is not touched.
+No function is copied. The inner test compiles `encode.go` through `go test -overlay`, with one mechanical change made by `ipInstrument`: each call to `os.Remove`, `os.Rename`, `os.Stat`, `os.Lstat`, `os.Chmod`, `os.Chtimes` and `os.OpenFile` becomes a call to `ipfs`, which counts it, can stop the run or fail it, and otherwise passes it to `os`. The working tree is not touched.
 
 Two things are stand-ins:
 
@@ -50,17 +50,17 @@ Two things are stand-ins:
 
 ## Does your change touch it?
 
-Sync commit: `6caba65`. The check was last confirmed to describe the code at this commit.
+Sync commit: `c357152`, plus the uncommitted fix for `fideo-1ke` and `fideo-82x` (`distinctFiles` and `mayExist` in `encode.go`, `clobbersOtherFile` in `handlers.go`). Once that fix is committed, put its commit here.
 
 ```bash
-git diff 6caba65 -- internal/fideo/encode.go internal/fideo/discover.go
+git diff c357152 -- internal/fideo/encode.go internal/fideo/discover.go
 ```
 
 Run the check when that diff touches any of these:
 
 | Code | What depends on it |
 | --- | --- |
-| `encode.go`: `processFile` (the in-place branches, `reportFailure`, cleanup on cancel and failure), `createScratch`, `finishInPlace`, `copyFileAttrs`, `sameFile`, `pathExists`, `tempOutputPath`, `inPlaceDest`, `tempOutputMarker` | Run as they are. Every property. |
+| `encode.go`: `processFile` (the in-place branches, `reportFailure`, cleanup on cancel and failure), `createScratch`, `finishInPlace`, `copyFileAttrs`, `sameFile`, `distinctFiles`, `pathExists`, `mayExist`, `tempOutputPath`, `inPlaceDest`, `tempOutputMarker` | Run as they are. Every property. |
 | `encode.go`: any call to an `os` function | `ipInstrument` must know it. An unknown call stops the check with "does not intercept". |
 | `encode.go`: the arguments ffmpeg and ffprobe are given, and how their exit is read | The stand-ins in `ipStubs` take the output path as ffmpeg's last argument. |
 | `discover.go`: `findVideos` | `NoStrayOutput` asks it what a scan would list. |
@@ -97,15 +97,15 @@ Decide which of three things you have:
 2. **A stand-in that is wrong.** The stand-in ffmpeg did something the real one cannot, or a kill is modelled wrongly. Correct `ipStubs` or `ipBefore`.
 3. **An intended change.** The change makes a promise no longer what fideo should do. Say so to the user before you edit the property. Never weaken a property only to get a pass.
 
-### Open finding
+### What it has found
 
-The check fails at the sync state, on `VideoSurvives` and `ReportMatchesDisk` (`fideo-1ke`).
+The check passes at the sync state. Its first run found `fideo-1ke`, and a change to `finishInPlace` can bring it back.
 
-After `finishInPlace` renames the scratch file over the destination, it runs `if !sameFile(dest, src) { os.Remove(src) }`. `sameFile` returns false when either `os.Stat` fails. In a plain `--overwrite`, `dest` is `src`, so a Stat that fails for any reason other than the file being absent makes the code remove the file it has just written. The original went with the rename. The worker reports done.
+After the rename, `finishInPlace` ran `if !sameFile(dest, src) { os.Remove(src) }`. `sameFile` is false when either `os.Stat` fails, so a failed lookup was read as "a different file". In a plain `--overwrite`, `dest` is `src`, and the code removed the file it had just written. The worker reported done.
 
-It shows in the scenarios where the destination is the source. It needs a file lookup to fail at one exact moment, so it cannot be triggered on demand in the real app.
+It was first seen only with an injected failure. A review then reproduced it in the real app: in a directory whose inherited ACL denies reading the attributes of new files, `fideo --overwrite clip.mp4` lost the video every time (`lookup_error_darwin_test.go` keeps that case).
 
-Until it is fixed, a correct run of the check is: those two properties broken, 2 runs in each of these scenarios, and nothing else. `VideoSurvives`: recompress a private clip, recompress a shared clip, `--format mp4` on CLIP.MP4, a crashed run's scratch file is in the way, a symlink to another video sits at the scratch path. `ReportMatchesDisk`: the same, and the source is a symlink. Another scenario or another property in the list is a new break.
+The fix is `distinctFiles`: the source is removed only when both lookups succeed and say two files. The rule behind it: `sameFile` and `pathExists` answer false for "could not tell", so never negate them. Ask the question whose false is the safe answer (`distinctFiles`, `mayExist`).
 
 ## When your change is meant to alter the replacement
 

@@ -44,17 +44,17 @@ The worker is a stand-in, plugged in through `model.launch` (`dsState.launch`, `
 
 ## Does your change touch it?
 
-Sync commit: `6caba65`. The check was last confirmed to describe the code at this commit.
+Sync commit: `c357152`, plus the uncommitted fix for `fideo-1ke` and `fideo-82x` (`distinctFiles` and `mayExist` in `encode.go`, `clobbersOtherFile` in `handlers.go`). Once that fix is committed, put its commit here.
 
 ```bash
-git diff 6caba65 -- internal/fideo/encode.go internal/fideo/handlers.go
+git diff c357152 -- internal/fideo/encode.go internal/fideo/handlers.go
 ```
 
 Run the check when that diff touches any of these:
 
 | Code | What depends on it |
 | --- | --- |
-| `encode.go`: `resolveOutputPath`, `getOutputPath`, `inPlaceDest`, `tempOutputPath`, `containerOf`, `pathExists`, `sameFile`, `createScratch`, `finishInPlace` | Run as they are. Every property. |
+| `encode.go`: `resolveOutputPath`, `getOutputPath`, `inPlaceDest`, `tempOutputPath`, `containerOf`, `pathExists`, `mayExist`, `sameFile`, `distinctFiles`, `createScratch`, `finishInPlace` | Run as they are. Every property. |
 | `handlers.go`: `startProcessing`, `markInPlaceCollisions`, `sameDestination`, `fillSlots`, `clobbersOtherFile`, `startFile`, `handleOverwritePromptKey`, `handleOverwriteConfirm`, `handleOverwriteSkip`, `handleDone` | Run as they are. Every property. |
 | `encode.go`: `processFile`, where it writes and when | Copied by hand into `dsState.launch`, `write` and `finish`. |
 

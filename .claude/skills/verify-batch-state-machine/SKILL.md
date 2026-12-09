@@ -39,10 +39,10 @@ Each state is checked against these properties (`exProperties` in the test file)
 
 ## Does your change touch it?
 
-Sync commit: `6caba65`. The check was last confirmed to describe the code at this commit.
+Sync commit: `c357152`, plus the uncommitted fix for `fideo-82x` (`clobbersOtherFile` now asks through `mayExist`). Once that fix is committed, put its commit here.
 
 ```bash
-git diff 6caba65 -- internal/fideo/handlers.go internal/fideo/model.go internal/fideo/encode.go internal/fideo/app.go
+git diff c357152 -- internal/fideo/handlers.go internal/fideo/model.go internal/fideo/encode.go internal/fideo/app.go
 ```
 
 Run the check when that diff touches any of these:
@@ -52,7 +52,7 @@ Run the check when that diff touches any of these:
 | `handlers.go`: `promptSettle`, `startFile`, `fillSlots`, `clobbersOtherFile`, `tryStartNextFile`, `batchSettled`, `markInPlaceCollisions`, `sameDestination`, `startProcessing`, `handleOverwriteConfirm`, `handleOverwriteSkip`, `handleProcessingStart`, `handleDone`, `handleError`, `handleCancel`, `handleKeyPress`, `toggleAllPending`, `handleOverwritePromptKey`, `cancelAll` | Run as they are. Every property. |
 | `model.go`: `Update`, `dispatch`, `now`, the `model` struct | Run as they are. A new field fails `TestBatchExploreFields` until it is sorted. |
 | `discover.go`: the `videoFile` struct, `fileStatus` | The same field check. |
-| `encode.go`: `resolveOutputPath`, `inPlaceDest`, `getOutputPath`, `pathExists`, `sameFile` | Run as they are. `DistinctOutputs`, `AskBeforeOverwrite`. |
+| `encode.go`: `resolveOutputPath`, `inPlaceDest`, `getOutputPath`, `pathExists`, `mayExist`, `sameFile` | Run as they are. `DistinctOutputs`, `AskBeforeOverwrite`. |
 | `encode.go`: `processFile`, which messages it sends and when | Copied by hand into `exState.enabled` and `exState.step`. |
 | `app.go`: the loop in `Run` that cancels everything in `m.cancels` after the program ends | Copied by hand into `exState.verifySlots`. |
 

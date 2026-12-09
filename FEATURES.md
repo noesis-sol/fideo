@@ -206,6 +206,9 @@ the TUI in a pseudo-terminal (`github.com/creack/pty`, a test-only dependency).
   `inplace_keep_test.go` `TestFinishInPlace` (replace, keep a larger or equal
   re-encode, format conversion), `TestFinishInPlaceNoteSizes`,
   `TestFinishInPlaceRenameFailure`, `TestHandleDoneRecordsNote`;
+  `lookup_error_darwin_test.go` `TestFinishInPlaceKeepsReencodeWhenUnsure`
+  (macOS: a failed lookup after the swap must not remove the re-encode,
+  fideo-1ke);
   `worker_test.go` `TestProcessFileInvalidIndex`.
   (integration): `worker_integration_test.go`
   `TestProcessFileSuccessIntegration` runs `processFile` on a real clip, with
@@ -278,7 +281,9 @@ the TUI in a pseudo-terminal (`github.com/creack/pty`, a test-only dependency).
   has been up for `promptSettle`, read from `model.clock`, and the answer is
   applied on the key press (fideo-9ry).
 - **Tests** (unit): `fixes_test.go` `TestFillSlotsPromptsOnDistinctInPlaceDest`
-  (the in-place case only); `cancel_all_test.go`
+  (the in-place case only); `lookup_error_test.go`
+  `TestClobbersOtherFileAsksWhenUnsure` (a destination that is a dangling
+  symlink or cannot be looked up is asked about, fideo-82x); `cancel_all_test.go`
   `TestCancelAllWithNothingInFlight`, `TestCancelAllWaitsForLaunchingWorker`
   (Cancel all dropping the queue, settling on `m.cancels` and not reporting
   "All done!"); `overwrite_prompt_test.go` (existing `out_` files in a temp

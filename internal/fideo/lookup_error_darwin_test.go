@@ -1,0 +1,63 @@
+package fideo
+
+import (
+	"errors"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// TestFinishInPlaceKeepsReencodeWhenUnsure pins fideo-1ke: plain --overwrite
+// renames the re-encode over its source, and a failed lookup afterwards must
+// not be read as "a different file" and have the re-encode removed. The os
+// package is the real one; the lookup fails because of the directory's ACL.
+func TestFinishInPlaceKeepsReencodeWhenUnsure(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "clip.mp4")
+	writeSized(t, src, 200, 's')
+	denyStatOfNewFiles(t, dir)
+	tmp := tempOutputPath(src, src)
+	writeSized(t, tmp, 100, 't')
+
+	if _, err := finishInPlace(tmp, src, src); err != nil {
+		t.Fatalf("finishInPlace: %v", err)
+	}
+	got, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("the video is gone: the original was replaced, then the re-encode removed: %v", err)
+	}
+	if string(got) != strings.Repeat("t", 100) {
+		t.Errorf("%s holds %d bytes starting %q, want the re-encode", src, len(got), got[:min(len(got), 1)])
+	}
+}
+
+// denyStatOfNewFiles gives dir an inherited ACL entry under which files created
+// there afterwards cannot be stat-ed, though they can still be read, renamed and
+// removed. Files already in dir keep no such entry. It skips the test where the
+// filesystem does not behave that way.
+func denyStatOfNewFiles(t *testing.T, dir string) {
+	t.Helper()
+	const entry = "everyone deny readattr,file_inherit,only_inherit"
+	if out, err := exec.Command("chmod", "+a", entry, dir).CombinedOutput(); err != nil {
+		t.Skipf("chmod +a %q failed: %v %s", entry, err, out)
+	}
+	t.Cleanup(func() {
+		// Drop the entries so the temp directory can be removed.
+		entries, _ := os.ReadDir(dir)
+		for _, e := range entries {
+			_ = exec.Command("chmod", "-N", filepath.Join(dir, e.Name())).Run()
+		}
+		_ = exec.Command("chmod", "-N", dir).Run()
+	})
+	probe := filepath.Join(dir, ".acl-probe")
+	if err := os.WriteFile(probe, []byte("x"), 0o644); err != nil {
+		t.Skipf("cannot create a file under the ACL: %v", err)
+	}
+	defer os.Remove(probe)
+	if _, err := os.Stat(probe); err == nil || errors.Is(err, fs.ErrNotExist) {
+		t.Skipf("a file created under the ACL is still stat-able here (err=%v)", err)
+	}
+}

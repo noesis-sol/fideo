@@ -116,9 +116,9 @@ func (m model) fillSlots(skipIdx int, cmds []tea.Cmd) (model, []tea.Cmd) {
 // non-in-place out_ file. Sameness is asked of the filesystem (sameFile) rather
 // than decided by comparing spellings: a case-only difference is the source on a
 // case-insensitive filesystem but a distinct file to protect on a case-sensitive
-// one.
+// one. A destination fideo cannot look up is asked about, not assumed free.
 func clobbersOtherFile(f videoFile) bool {
-	return pathExists(f.outPath) && !sameFile(f.outPath, f.path)
+	return mayExist(f.outPath) && !sameFile(f.outPath, f.path)
 }
 
 func (m model) tryStartNextFile() (model, tea.Cmd) {
