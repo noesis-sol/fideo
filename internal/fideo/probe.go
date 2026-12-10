@@ -2,6 +2,7 @@ package fideo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,30 +12,51 @@ import (
 	"strings"
 )
 
-// videoMetadata holds the ffprobe-derived fields we display and use for progress.
+// videoMetadata holds the ffprobe-derived fields we display and use for progress,
+// and the streams an encode must carry.
 type videoMetadata struct {
 	codec    string
 	width    string
 	height   string
 	bitrate  string // raw bps as reported by ffprobe; may be "N/A" or empty
 	duration float64
+	// streams are the source's real video, audio and subtitle streams, in input
+	// order. Data tracks, attachments and cover art are left out: an iPhone .mov
+	// carries several data tracks that no output needs.
+	streams []sourceStream
 }
 
-// probeMetadata fetches codec, dimensions, bitrate, and duration in a single
-// ffprobe invocation — spawn cost dominates ffprobe latency, so one call beats
-// three parallel ones.
+// streamKind is the kind of a stream an encode carries.
+type streamKind int
+
+const (
+	videoStream streamKind = iota
+	audioStream
+	subtitleStream
+)
+
+// sourceStream is one stream of the source: its index in the input file, its
+// kind and its codec as ffprobe names it.
+type sourceStream struct {
+	index int
+	kind  streamKind
+	codec string
+}
+
+// probeMetadata fetches codec, dimensions, bitrate, duration and the stream list
+// in a single ffprobe invocation — spawn cost dominates ffprobe latency, so one
+// call beats several parallel ones.
 func (vs *videoService) probeMetadata(ctx context.Context, path string) (videoMetadata, error) {
 	if path == "" {
 		return videoMetadata{}, fmt.Errorf("path cannot be empty")
 	}
 	// Ask for duration on both the stream and the format: Matroska/WebM often
 	// leave format=duration as "N/A", in which case the per-stream value is the
-	// only one available. We take the first that parses (see the loop below).
+	// only one available. parseProbeOutput takes the first that parses.
 	args := []string{
 		"-v", "error",
-		"-select_streams", "v:0",
-		"-show_entries", "stream=codec_name,width,height,duration:format=bit_rate,duration",
-		"-of", "default=noprint_wrappers=1",
+		"-show_entries", "stream=index,codec_type,codec_name,width,height,duration:stream_disposition=attached_pic:format=bit_rate,duration",
+		"-of", "json",
 		safeArgPath(path),
 	}
 	// CommandContext (not Command) so a user cancel during the probe phase aborts
@@ -64,44 +86,74 @@ func lastLine(s string) string {
 	return strings.TrimSpace(lines[len(lines)-1])
 }
 
-// parseProbeOutput turns ffprobe's key=value listing into videoMetadata. A
-// source with no video stream — an audio-only .m4v/.mp4, say — yields no
-// stream fields at all; that is reported as an error here so the file is
-// refused with a clear reason rather than handed to ffmpeg, which would fail
-// on the scale filter with a cryptic message.
-func parseProbeOutput(out []byte) (videoMetadata, error) {
-	var meta videoMetadata
-	for _, line := range strings.Split(string(out), "\n") {
+// probeOutput is the part of ffprobe's JSON listing that probeMetadata asks for.
+// A value ffprobe cannot tell (N/A) is left out of the listing.
+type probeOutput struct {
+	Streams []struct {
+		Index       int    `json:"index"`
+		CodecType   string `json:"codec_type"`
+		CodecName   string `json:"codec_name"`
+		Width       int    `json:"width"`
+		Height      int    `json:"height"`
+		Duration    string `json:"duration"`
+		Disposition struct {
+			AttachedPic int `json:"attached_pic"`
+		} `json:"disposition"`
+	} `json:"streams"`
+	Format struct {
+		BitRate  string `json:"bit_rate"`
+		Duration string `json:"duration"`
+	} `json:"format"`
+}
 
-		key, val, ok := strings.Cut(line, "=")
-		if !ok {
+// parseProbeOutput turns ffprobe's JSON listing into videoMetadata. The first
+// video stream that is not cover art is the one displayed and sized. A source
+// with no such stream — an audio-only .m4v/.mp4, say — is reported as an error
+// here so the file is refused with a clear reason rather than handed to
+// ffmpeg, which would fail on the scale filter with a cryptic message.
+func parseProbeOutput(out []byte) (videoMetadata, error) {
+	var probe probeOutput
+	if err := json.Unmarshal(out, &probe); err != nil {
+		return videoMetadata{}, fmt.Errorf("unreadable ffprobe output: %w", err)
+	}
+	meta := videoMetadata{bitrate: probe.Format.BitRate}
+	if meta.bitrate == "" {
+		meta.bitrate = "N/A"
+	}
+	videoDuration := ""
+	for _, st := range probe.Streams {
+		kind, counted := streamKinds[st.CodecType]
+		if !counted || (kind == videoStream && st.Disposition.AttachedPic != 0) {
 			continue
 		}
-		val = strings.TrimSpace(val)
-		switch key {
-		case "codec_name":
-			meta.codec = val
-		case "width":
-			meta.width = val
-		case "height":
-			meta.height = val
-		case "bit_rate":
-			meta.bitrate = val
-		case "duration":
-			// Both the stream and format sections emit a duration line; keep the
-			// first that parses to a positive value so a valid stream duration
-			// isn't clobbered by a later "N/A" from the format section.
-			if meta.duration == 0 {
-				if d, err := strconv.ParseFloat(val, 64); err == nil && d > 0 {
-					meta.duration = d
-				}
-			}
+		if kind == videoStream && meta.width == "" && st.Width > 0 && st.Height > 0 {
+			meta.codec = st.CodecName
+			meta.width = strconv.Itoa(st.Width)
+			meta.height = strconv.Itoa(st.Height)
+			videoDuration = st.Duration
 		}
+		meta.streams = append(meta.streams, sourceStream{index: st.Index, kind: kind, codec: st.CodecName})
 	}
-	if meta.width == "" || meta.height == "" {
+	if meta.width == "" {
 		return meta, errors.New("no video stream found (audio-only or unreadable file)")
 	}
+	// Either duration can be missing (see probeMetadata); the first that parses
+	// wins.
+	for _, d := range []string{videoDuration, probe.Format.Duration} {
+		if v, err := strconv.ParseFloat(d, 64); err == nil && v > 0 {
+			meta.duration = v
+			break
+		}
+	}
 	return meta, nil
+}
+
+// streamKinds maps ffprobe's codec_type to the kinds an encode carries. Data
+// and attachment streams have no entry.
+var streamKinds = map[string]streamKind{
+	"video":    videoStream,
+	"audio":    audioStream,
+	"subtitle": subtitleStream,
 }
 
 // formatVideoInfo renders the user-facing one-line summary from probed metadata.

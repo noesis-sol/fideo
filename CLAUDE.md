@@ -35,6 +35,15 @@ Fideo is a terminal user interface (TUI) application for compressing video files
   and names/detail lines are truncated to its width, so the frame never overflows
 - Auto-compression with optimized ffmpeg settings
 - Batch compression of multiple files with bounded concurrency
+- One row per file: whether two command-line paths name one video is asked of
+  the filesystem (`os.SameFile` in `createModelFromPaths`), so a video reached
+  through a symlinked directory, by an absolute and a relative path, or (where
+  the filesystem folds case) in another case is listed once. A path with a `..` element has its directory
+  resolved first (`physicalDir`, `physicalPattern`), because cleaning `link/..`
+  as text names a different directory than the system does. The last name is
+  never resolved, so a source that is a symlink is still replaced as itself
+- Every video, audio and subtitle stream is carried, not only the first video
+  and audio (see Streams under ffmpeg Settings Used)
 - Output format conversion (mp4/mov/mkv/webm) and size presets (`--size`)
 - Optional hardware-accelerated encoding (`--hw`: VideoToolbox/NVENC/QSV/AMF)
 - In-place replacement (`--overwrite`): replace each source with its compressed
@@ -153,6 +162,10 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   The missing-ffmpeg dialog copies through a `clipboard` value (OS, PATH lookup,
   command constructor; `systemClipboard()` in production), so the tool chosen per
   OS is tested and a stand-in process takes the text instead of the real clipboard.
+  `isOwnOutput(name, exts, isEntry)` takes its directory lookup as `isEntry`
+  (`isFileEntry`, an `os.Lstat`, in production), so whether a scan skips an
+  `out_` file is tested both for a filesystem that folds case, ß/SS and the two
+  Unicode forms of é into one name and for one that keeps them apart.
 
 - **Integration tests** — `go test -tags=integration ./...`. Behind the
   `integration` build tag: they generate a tiny clip, run a real ffmpeg encode end
@@ -180,10 +193,10 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   has the details.
 
 - **Exhaustive output-name check** — `scripts/verify-destinations.sh`, behind the
-  `formal` build tag. Run it after any change to how output paths are chosen or
-  compared. Its result depends on the host filesystem. The
-  `verify-output-destinations` skill has the details, including the finding it
-  fails on today on macOS.
+  `formal` build tag and run by `scripts/check-full.sh`. Run it after any change
+  to how output paths are chosen or compared, or to how command-line paths become
+  rows. Its result depends on the host filesystem. The
+  `verify-output-destinations` skill has the details.
 
 - **Local Linux reproduction** — `docker build -f Dockerfile.test -t fideo-test .`
   then `docker run --rm fideo-test`. Runs vet + unit + integration on Linux with
@@ -219,10 +232,24 @@ encode.go (`ffmpegArgs` / `profileFor`).
   HDR phone clips, 4:2:2 ProRes, and 4:4:4 screen recordings don't yield High 10 /
   High 4:2:2 profiles that many players and hardware decoders refuse. No
   tone-mapping is done, so HDR sources come out SDR-flat.
-- Audio: AAC at 96k (Opus at 96k for webm). For webm an `aformat` filter
-  (`opusLayouts`) maps the source's channel layout onto one libopus accepts, so a
-  5.1(side) AC3/DTS track from an MKV becomes 5.1 instead of failing to open the
-  encoder ("Invalid channel layout 5.1(side)")
+- Audio: every audio track at AAC 96k (Opus 96k for webm). For webm an `aformat`
+  filter (`opusLayouts`) maps each track's channel layout onto one libopus
+  accepts, so a 5.1(side) AC3/DTS track from an MKV becomes 5.1 instead of
+  failing to open the encoder ("Invalid channel layout 5.1(side)")
+- Streams: the probe lists every stream in one ffprobe call (`-of json`), and
+  `videoMetadata.streams` keeps the real video, audio and subtitle streams (no
+  data tracks, attachments or cover art). A source with one video and at most
+  one audio stream and no subtitle gets no `-map`, the same arguments as before
+  streams were counted. Any other source has each counted stream mapped by index
+  (`planStreams`), and every video and audio stream is encoded the way a lone one
+  is. Subtitles: mp4/mov/m4v take text subtitles as `mov_text`, webm as `webvtt`;
+  mkv copies subrip/ass/ssa/webvtt and the bitmap formats (PGS, DVD, DVB) and
+  converts `mov_text` to srt; avi and unknown containers take none. A bitmap
+  subtitle cannot become text. What the container cannot hold is handled in
+  `processFile` (`dropNote`): under `--overwrite` the source is not encoded at
+  all and its row is done with the note `kept original: mp4 cannot hold subtitle
+  track 1 (hdmv_pgs_subtitle)`; an `out_` copy is made without that stream and
+  its note reads `left out: …`
 - Concurrency: software encodes are thread-capped per job so parallel jobs don't
   thrash. The budget is `NumCPU / jobs`, where `jobs` is what will actually run
   side by side — in-flight plus still-queued files, capped at `maxConcurrent`
@@ -231,14 +258,26 @@ encode.go (`ffmpegArgs` / `profileFor`).
 - Output: written next to the source with an `out_` prefix, with collision-safe
   naming within a batch. With `--overwrite`, the source file is replaced in place
   instead: ffmpeg encodes to a hidden `.…fideo-tmp` scratch file next to the
-  destination, which is atomically renamed over the original on success (and the
-  original removed if `--format` changed its extension). Before the rename the
+  destination, which is put in place on success (and the original removed if
+  `--format` changed its extension). How it is put in place depends on consent
+  (`finishInPlace`): a plain `--overwrite`, a destination that is another name of
+  the source, or a destination the user chose Overwrite for at the prompt
+  (`videoFile.overwriteAgreed`, set by `startFile` for each launch) gets an atomic
+  rename over it. Any other `--format` conversion had a free destination when it
+  started, so it lands only if that name is still free (`renameNoReplace`:
+  `os.Link`, then the scratch file removed). A file another program put there
+  during the encode is left alone, the source is kept, and the row errors with
+  `kept clip.mov: clip.mp4 appeared during the encode, and was left alone`. Where
+  hard links are refused (FAT, exFAT, some network shares) it looks with
+  `os.Lstat` and then renames, which leaves a short window. Before the rename the
   scratch file takes the source's permission bits and access/modification times
   (`copyFileAttrs`), so a private `0600` clip isn't republished world-readable; the scratch file
   itself is pre-created owner-only (`createScratch`), so it isn't readable by others mid-encode either. When the destination is
   the source itself and the re-encode is no smaller than it, the scratch file is
   discarded and the original kept, with a note on its row (`finishInPlace`); a
-  `--format` conversion is applied whatever its size. A bare `--overwrite` keeps
+  `--format` conversion is applied whatever its size. The original is also kept,
+  unencoded, when the output container cannot hold one of its streams (see
+  Streams above). A bare `--overwrite` keeps
   each file's own container; pair it with `--format` to also convert (a source
   whose extension already names the format in another case, e.g. `CLIP.MP4` under
   `--format mp4`, keeps its spelling, so it is replaced rather than duplicated on a
@@ -247,16 +286,28 @@ encode.go (`ffmpegArgs` / `profileFor`).
   A lookup that fails is never taken as an answer: after the swap the source is
   removed only when it is known to be a separate file (`distinctFiles`), and a
   destination that cannot be looked up, or is a dangling symlink, gets the
-  prompt like any existing file (`mayExist`). The collision
+  prompt like any existing file (`mayExist`). Outside `--overwrite`, a file whose
+  `out_` destination is the source itself (a hard link, or a symlink either way)
+  is refused in `fillSlots` with a per-file error and never prompted
+  (`refuseOutputIsSource`): ffmpeg would truncate the file it reads, and no answer
+  makes that safe. When every file of a batch is refused, `startProcessing` marks
+  it done, so the footer reads "Done — some files had errors". The collision
   prompt is skipped when the destination *is* the source (the consented case), but
   an in-place `--format` conversion onto a *different*, pre-existing file still
   prompts before clobbering it. Two selected sources that would map to the same
   in-place destination (e.g. `clip.mov` and `clip.mp4` under `--format mp4`) are
   refused with a per-file error — there is no safe disambiguation in this mode —
-  while the rest of the batch proceeds (see `markInPlaceCollisions`). Destinations
-  that differ only in case (`clip.MOV` / `clip.mov`) collide only where the
-  filesystem makes them one file (`sameDestination`), so a case-sensitive
-  filesystem lets both through.
+  while the rest of the batch proceeds (see `markInPlaceCollisions`, which
+  compares every pair). Whether two destinations are one file is the
+  filesystem's to say, never the spelling's (`sameDestination`): case, the two
+  Unicode forms of a letter, ß and SS, and a directory reached through a symlink
+  or by an absolute and a relative path all spell one file differently. When both
+  destinations are on disk and can be looked up, `os.SameFile` answers. Otherwise
+  the source is asked, re-spelled with the other destination's name, through
+  `sameEntry` (`os.Lstat`). So `clip.MOV` / `clip.mov` collide only where the
+  filesystem makes them one file, and a case-sensitive filesystem lets both
+  through. `resolveOutputPath` asks the same question, so an `out_` name is taken
+  when it may be one file with another file's output.
 
 ## Rendering & Performance Notes
 

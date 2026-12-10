@@ -56,6 +56,9 @@ var exProperties = []exProperty{
 	{"AskBeforeOverwrite",
 		"An encode starts over an existing file other than its own source only on an Overwrite answer given after the prompt had shown that file's name for promptSettle.",
 		"A video the user was never asked about is destroyed."},
+	{"NeverWritesItsSource",
+		"Outside --overwrite an encode never starts whose destination is its own source (an out_ name linked to it).",
+		"ffmpeg truncates the file it is reading: the source is destroyed and its row reads done."},
 	{"DistinctOutputs",
 		"Two running encodes never write the same destination.",
 		"One output clobbers the other; with --overwrite a source is lost."},
@@ -79,8 +82,9 @@ var exProperties = []exProperty{
 // exScenario is one bounded world to explore.
 type exScenario struct {
 	name          string
-	sources       []string // the picker's rows, in order; none selected at the start
-	existing      []string // other files already on disk
+	sources       []string          // the picker's rows, in order; none selected at the start
+	existing      []string          // other files already on disk
+	links         map[string]string // name: a hard link to that source
 	maxConcurrent int
 	inPlace       bool   // --overwrite
 	format        string // --format
@@ -97,6 +101,8 @@ func exScenarios() []*exScenario {
 			existing: []string{"out_a.mp4", "out_b.mp4"}, maxConcurrent: 2, format: "mp4"},
 		{name: "shared stem, 1 slot", sources: []string{"a.mp4", "a.mov", "b.mp4"},
 			existing: []string{"out_a.mp4", "out_b.mp4"}, maxConcurrent: 1, format: "mp4"},
+		{name: "out_ name linked to its source", sources: []string{"a.mp4", "b.mp4"},
+			existing: []string{"out_b.mp4"}, links: map[string]string{"out_a.mp4": "a.mp4"}, maxConcurrent: 1},
 		{name: "--overwrite --format mp4", sources: []string{"a.mov", "a.mp4", "b.mov"},
 			existing: []string{"b.mp4"}, maxConcurrent: 2, inPlace: true, format: "mp4"},
 	}
@@ -113,6 +119,11 @@ func (sc *exScenario) prepare(t *testing.T) {
 	}
 	for _, name := range append(slices.Clone(sc.sources), sc.existing...) {
 		if err := os.WriteFile(filepath.Join(sc.dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, src := range sc.links {
+		if err := os.Link(filepath.Join(sc.dir, src), filepath.Join(sc.dir, name)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -250,8 +261,15 @@ func (s *exState) launch(m model, idx int, ctx context.Context, _ context.Cancel
 			s.fail("DistinctOutputs", "%s and %s both write %s", s.name(w.idx), f.name, filepath.Base(f.outPath))
 		}
 	}
+	if !s.sc.inPlace && sameFile(f.outPath, f.path) {
+		s.fail("NeverWritesItsSource", "%s started writing %s, which is %s itself", f.name, filepath.Base(f.outPath), f.name)
+	}
 	if clobbersOtherFile(f) && s.consent != f.outPath {
 		s.fail("AskBeforeOverwrite", "%s started over the existing %s without an Overwrite answer to a prompt the user had time to read",
+			f.name, filepath.Base(f.outPath))
+	}
+	if f.overwriteAgreed && s.consent != f.outPath {
+		s.fail("AskBeforeOverwrite", "%s started free to replace whatever is at %s without an Overwrite answer to a prompt the user had time to read",
 			f.name, filepath.Base(f.outPath))
 	}
 	s.workers = append(s.workers, &exWorker{idx: idx, ctx: ctx, out: f.outPath})
@@ -491,6 +509,7 @@ func (s *exState) perturb() {
 	for i := range s.m.files {
 		f := &s.m.files[i]
 		f.progress, f.info, f.outInfo, f.note, f.err = 0.25, "perturbed", "perturbed", "perturbed", errors.New("perturbed")
+		f.overwriteAgreed = !f.overwriteAgreed // startFile sets it afresh for each launch
 	}
 	if !s.m.showOverwritePrompt {
 		s.m.overwriteCursor = (s.m.overwriteCursor + 1) % 3
@@ -554,7 +573,7 @@ var exModelFields = map[string]string{
 var exFileFields = map[string]string{
 	"path": "fixed", "name": "fixed", "selected": "state", "explicit": "fixed", "status": "state",
 	"progress": "display", "info": "display", "outInfo": "display", "outPath": "state",
-	"note": "display", "err": "display",
+	"note": "display", "err": "display", "overwriteAgreed": "display",
 }
 
 // fingerprint is the state reduced to what the batch decides on. Two states
@@ -783,8 +802,8 @@ func TestBatchExplore(t *testing.T) {
 			sc.prepare(t)
 			began := time.Now()
 			res := sc.explore(t, stopAt)
-			t.Logf("%d states, %d steps in %s; rows %v, existing files %v, maxConcurrent %d",
-				res.states, res.steps, time.Since(began).Round(time.Millisecond), sc.sources, sc.existing, sc.maxConcurrent)
+			t.Logf("%d states, %d steps in %s; rows %v, existing files %v, links %v, maxConcurrent %d",
+				res.states, res.steps, time.Since(began).Round(time.Millisecond), sc.sources, sc.existing, sc.links, sc.maxConcurrent)
 			for _, p := range exProperties {
 				evs, hit := res.broken[p.name]
 				if !hit {

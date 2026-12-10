@@ -51,7 +51,6 @@ func TestResolveOutputPathDisambiguates(t *testing.T) {
 			[]string{"out_a.mp4", "out_a_mov.mp4", "out_a-1.mp4", "out_a-2.mp4"},
 		},
 		{"source extension is lowercased", "mp4", []string{"a.mp4", "a.MOV"}, []string{"out_a.mp4", "out_a_mov.mp4"}},
-		{"claims differing only in case are taken", "mp4", []string{"A.mp4", "a.mov"}, []string{"out_A.mp4", "out_a_mov.mp4"}},
 		{"no format keeps each container apart", "", []string{"a.mp4", "a.mov"}, []string{"out_a.mp4", "out_a.mov"}},
 		{"other directories do not collide", "mp4", []string{"a.mp4", filepath.Join("d", "a.mov")}, []string{"out_a.mp4", filepath.Join("d", "out_a.mp4")}},
 	}

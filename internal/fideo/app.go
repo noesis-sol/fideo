@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -152,13 +153,21 @@ func collectVideosFromArg(arg string) ([]videoFile, error) {
 		if !videoExtensions[ext] {
 			return nil, fmt.Errorf("%s is not a supported video file\nSupported extensions: .mp4, .mov, .avi, .mkv, .m4v, .webm", arg)
 		}
-		absPath, err := filepath.Abs(arg)
+		// The file itself is kept as named, even when it is a symlink: --overwrite
+		// replaces that name. Only its directory is resolved, and only where
+		// cleaning it as text would name another one (physicalDir).
+		name := filepath.Base(arg)
+		dir, err := physicalDir(arg[:len(arg)-len(name)])
+		if err != nil {
+			return nil, fmt.Errorf("error resolving path: %w", err)
+		}
+		absPath, err := filepath.Abs(filepath.Join(dir, name))
 		if err != nil {
 			return nil, fmt.Errorf("error resolving path: %w", err)
 		}
 		return []videoFile{{
 			path:     absPath,
-			name:     filepath.Base(arg),
+			name:     name,
 			selected: true,
 			explicit: true,
 		}}, nil
@@ -175,11 +184,15 @@ func collectVideosFromArg(arg string) ([]videoFile, error) {
 }
 
 // createModelFromPaths merges the videos referenced by every positional
-// argument into one model, deduping by absolute path. A single argument keeps
-// the previous behavior (directory discovery, auto-start of one named file).
+// argument into one model, one row per file. Whether two paths are one file is
+// asked of the filesystem (os.SameFile), as only it knows: a directory reached
+// through a symlink, /tmp and /private/tmp, an absolute and a relative path, the
+// two Unicode forms of a name, or two cases on a case-insensitive filesystem all
+// spell one file differently. A single argument keeps the previous behavior
+// (directory discovery, auto-start of one named file).
 func createModelFromPaths(paths []string) (model, error) {
 	var allFiles []videoFile
-	seen := make(map[string]int) // absolute path -> index in allFiles
+	var infos []os.FileInfo // infos[i] is allFiles[i] on disk, nil if it could not be looked up
 
 	for _, p := range paths {
 		files, err := collectVideosFromArg(p)
@@ -187,15 +200,10 @@ func createModelFromPaths(paths []string) (model, error) {
 			return model{}, err
 		}
 		for _, f := range files {
-			// findVideos (the directory branch of collectVideosFromArg) returns
-			// relative paths, so re-resolve to absolute before deduping — the same
-			// file reached as a directory entry and as an explicit file arg would
-			// otherwise get two different keys and slip past the dedup.
-			key := f.path
-			if abs, err := filepath.Abs(f.path); err == nil {
-				key = abs
-			}
-			if i, ok := seen[key]; ok {
+			info, _ := os.Stat(f.path)
+			if i := slices.IndexFunc(infos, func(seen os.FileInfo) bool {
+				return info != nil && seen != nil && os.SameFile(seen, info)
+			}); i >= 0 {
 				// A file also named explicitly stays named (and selected),
 				// whichever argument reached it first.
 				if f.explicit {
@@ -203,7 +211,7 @@ func createModelFromPaths(paths []string) (model, error) {
 				}
 				continue
 			}
-			seen[key] = len(allFiles)
+			infos = append(infos, info)
 			allFiles = append(allFiles, f)
 		}
 	}

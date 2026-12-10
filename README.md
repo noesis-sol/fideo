@@ -101,10 +101,10 @@ folders. The following metacharacters are supported:
 | `?` | Any single character |
 | `[abc]` / `[a-z]` | One character from the set or range |
 
-> **Always quote your pattern** (`'...'`) so your shell passes it to fideo
-> literally instead of expanding it first. fideo accepts a single path/pattern
-> argument — an unquoted glob that your shell expands into several filenames will
-> be rejected with `only one path allowed`.
+> **Quote your pattern** (`'...'`) so your shell passes it to fideo literally
+> instead of expanding it first. fideo also accepts several paths, so a glob
+> your shell expands still works, but then the shell's own rules apply (zsh, for
+> one, stops with "no matches found" when nothing matches).
 
 ```bash
 # Every .mov in the current directory
@@ -166,7 +166,7 @@ already smaller than the cap is never upscaled.
 
 ### Output Format
 
-By default, output is MP4 (H.264 video, AAC audio) whatever the source container, so a WebM or MKV input isn't locked into its original, slower codecs. Use `--format` to pick another container (the one exception is a bare `--overwrite`, which keeps each file's own container unless `--format` is also given):
+By default, output is MP4 (H.264 video, AAC audio) whatever the source container, so a WebM or MKV input isn't locked into its original, slower codecs. Every video and audio stream of the source is kept, and so is each subtitle track the container can hold (see [Streams and subtitles](#streams-and-subtitles)). Use `--format` to pick another container (the one exception is a bare `--overwrite`, which keeps each file's own container unless `--format` is also given):
 
 | Format | Description |
 |--------|-------------|
@@ -180,6 +180,31 @@ fideo --format mp4 video.mov
 ```
 
 The flag works in any position and can be combined with directories, file paths, or wildcards.
+
+### Streams and subtitles
+
+Every video stream and every audio track is encoded (a film with a second
+language track keeps it), and each subtitle track goes into the output in the
+form its container takes:
+
+| Output container | Subtitles |
+|--------|-----------|
+| `mp4`, `mov`, `m4v` | Text subtitles, as `mov_text` |
+| `webm` | Text subtitles, as WebVTT |
+| `mkv` | SRT, ASS/SSA and WebVTT as they are, and bitmap subtitles (Blu-ray PGS, DVD, DVB); `mov_text` becomes SRT |
+| `avi` | None |
+
+A bitmap subtitle cannot be turned into text, so an `mp4` or `webm` output
+cannot hold one. In that case:
+
+- The `out_` copy is made without that track, and its row says `left out: …`.
+- With `--overwrite`, the original is kept untouched and not encoded, and its
+  row says `kept original: mp4 cannot hold subtitle track 1 (hdmv_pgs_subtitle)`.
+  Keep the file's own container (a bare `--overwrite`) or use `--format mkv` to
+  compress it.
+
+Cover art and data tracks (such as the ones an iPhone adds to a `.mov`) are
+not carried.
 
 ## ⌨️ Controls
 
@@ -203,7 +228,7 @@ Fideo uses optimized ffmpeg settings for the best balance between quality and fi
 | **Preset** | medium | Balanced compression speed and efficiency |
 | **CRF** | 28 | Quality level (lower = better quality) |
 | **Resolution** | 1080p | Shorter side capped (`--size` flag: 540p / 1080p / 2160p) |
-| **Audio Codec** | AAC | High compatibility |
+| **Audio Codec** | AAC (Opus for `webm`), every track | High compatibility |
 | **Audio Bitrate** | 96k | Optimized for voice/music |
 | **Output** | `out_{filename}` | Prefixed in same directory |
 
@@ -252,8 +277,13 @@ are a small, fixed resource, and piling on only adds overhead.
 - Reads both modern (`out_time_us`) and older (`out_time_ms`) ffmpeg progress
   output, so the progress bar stays accurate even on the ffmpeg builds that
   older Linux distributions ship.
-- Output-name collision handling is case-insensitive, matching how macOS
-  (APFS/HFS+) and Windows actually treat filenames.
+- Whether two output names are one file is asked of the filesystem, not read
+  from the spelling. On macOS (APFS/HFS+), `out_A.mp4` and `out_a.mp4` are one
+  file, and so are the two Unicode forms of `é`. On Windows the two cases are
+  one file. Two videos never share one output either way. A case-sensitive
+  Linux filesystem keeps such names apart, so each video keeps its natural name.
+- A video named twice, for example through a symlinked folder and by its own
+  path, is listed and encoded once.
 
 ## 📋 Requirements
 
@@ -322,6 +352,8 @@ go build -o fideo main.go && mv fideo ~/.local/bin/fideo
 - Output files are automatically prefixed with `out_` to avoid overwriting originals
 - A directory scan skips hidden files (such as the `._` sidecars macOS leaves on camera cards and network shares) and fideo's own `out_` outputs whose source sits beside them, so running `fideo` again doesn't re-compress them
 - If an output file already exists, you'll be prompted with options to overwrite, skip, or cancel
+- A file whose `out_` name is linked to the file itself (a hard link or a symlink) is skipped with an error on its row: ffmpeg cannot write the file it is reading
+- With `--overwrite --format`, a file that another program creates at the new name while fideo encodes is left alone: the original is kept and the row says why
 - With `--overwrite`, a file whose re-encode comes out no smaller than the original is left untouched, and its row says so
 - With `--overwrite`, a replaced file keeps the original's permissions and modification time
 - The progress bar uses a color gradient that transitions from cyan (start) to yellow (complete)

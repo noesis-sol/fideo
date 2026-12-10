@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 var videoExtensions = map[string]bool{
@@ -39,6 +41,10 @@ type videoFile struct {
 	outPath  string // resolved, collision-free output path (assigned when queued)
 	note     string // why a done file has no fresh output (e.g. original kept)
 	err      error  // Error for this specific file
+
+	// overwriteAgreed says the running encode was started by an Overwrite answer
+	// for the file at outPath, so it may replace that file (set by startFile).
+	overwriteAgreed bool
 }
 
 // safeArgPath guards a relative path against being misread by ffmpeg/ffprobe.
@@ -66,6 +72,10 @@ func findVideos(dir string) []videoFile {
 	if dir == "" {
 		return files
 	}
+	dir, err := physicalDir(dir)
+	if err != nil {
+		return files
+	}
 
 	if info, err := os.Stat(dir); err != nil || !info.IsDir() {
 		return files
@@ -76,7 +86,8 @@ func findVideos(dir string) []videoFile {
 		return files
 	}
 
-	sources := videoStems(entries)
+	exts := videoExtSpellings(entries)
+	isEntry := func(name string) bool { return isFileEntry(filepath.Join(dir, name)) }
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -96,7 +107,7 @@ func findVideos(dir string) []videoFile {
 		}
 
 		// Skip fideo's own outputs, but only if a corresponding source exists.
-		if isOwnOutput(name, sources) {
+		if isOwnOutput(name, exts, isEntry) {
 			continue
 		}
 
@@ -114,49 +125,64 @@ func isHidden(name string) bool {
 	return strings.HasPrefix(name, ".")
 }
 
-// videoStems maps the stem of every video file among entries to the set of its
-// lowercased extensions (e.g. "clip" -> {".mov", ".mp4"}).
-func videoStems(entries []os.DirEntry) map[string]map[string]bool {
-	stems := make(map[string]map[string]bool)
+// videoExtSpellings returns the extensions of the video files among entries,
+// spelled as written (e.g. {".mov", ".MP4"}).
+func videoExtSpellings(entries []os.DirEntry) map[string]bool {
+	exts := make(map[string]bool)
 	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+		ext := filepath.Ext(entry.Name())
+		if !entry.IsDir() && videoExtensions[strings.ToLower(ext)] {
+			exts[ext] = true
 		}
-		name := entry.Name()
-		ext := filepath.Ext(name)
-		if !videoExtensions[strings.ToLower(ext)] {
-			continue
-		}
-		stem := strings.TrimSuffix(name, ext)
-		if stems[stem] == nil {
-			stems[stem] = make(map[string]bool)
-		}
-		stems[stem][strings.ToLower(ext)] = true
 	}
-	return stems
+	return exts
 }
 
-// isOwnOutput reports whether name is an output fideo would write for one of
-// the videos in sources (see videoStems): out_<stem>.<ext> (getOutputPath),
-// or one resolveOutputPath disambiguated within a batch, out_<stem>_<srcext>.<ext>
-// or out_<stem>-<n>.<ext>. An out_ file whose source is gone is not one, so
-// it can still be listed and compressed.
-func isOwnOutput(name string, sources map[string]map[string]bool) bool {
+// isFileEntry reports whether the filesystem reaches an entry other than a
+// directory at p. A dangling symlink is still an entry.
+func isFileEntry(p string) bool {
+	info, err := os.Lstat(p)
+	return err == nil && !info.IsDir()
+}
+
+// isOwnOutput reports whether name is an output fideo would write for a video
+// beside it: out_<stem>.<ext> (getOutputPath), or one resolveOutputPath
+// disambiguated within a batch, out_<stem>_<srcext>.<ext> or out_<stem>-<n>.<ext>.
+// An out_ file whose source is gone is not one, so it can still be listed and
+// compressed.
+//
+// exts holds the directory's video extension spellings (videoExtSpellings) and
+// isEntry reports whether the directory has a non-directory entry the
+// filesystem reaches by a name (isFileEntry in production). The source is
+// looked up by name rather than matched by spelling: a case-insensitive
+// filesystem reaches A.mov as a.mov, so out_a.mp4 is its output there, while a
+// case-sensitive one keeps them apart.
+func isOwnOutput(name string, exts map[string]bool, isEntry func(name string) bool) bool {
 	rest, ok := strings.CutPrefix(name, outputPrefix)
 	if !ok {
 		return false
 	}
+	// hasSource reports whether a video named stem plus an extension is there;
+	// a non-empty srcExt (lowercase) restricts the extension to it.
+	hasSource := func(stem, srcExt string) bool {
+		for ext := range exts {
+			if (srcExt == "" || strings.ToLower(ext) == srcExt) && isEntry(stem+ext) {
+				return true
+			}
+		}
+		return false
+	}
 	stem := strings.TrimSuffix(rest, filepath.Ext(rest))
-	if len(sources[stem]) > 0 {
+	if hasSource(stem, "") {
 		return true
 	}
 	if i := strings.LastIndex(stem, "_"); i >= 0 {
-		if srcExt := "." + stem[i+1:]; videoExtensions[srcExt] && sources[stem[:i]][srcExt] {
+		if srcExt := "." + stem[i+1:]; videoExtensions[srcExt] && hasSource(stem[:i], srcExt) {
 			return true
 		}
 	}
 	if i := strings.LastIndex(stem, "-"); i >= 0 && isCounter(stem[i+1:]) {
-		return len(sources[stem[:i]]) > 0
+		return hasSource(stem[:i], "")
 	}
 	return false
 }
@@ -176,7 +202,7 @@ func isCounter(s string) bool {
 }
 
 func collectVideosFromPattern(pattern string) ([]videoFile, error) {
-	matches, err := filepath.Glob(pattern)
+	matches, err := filepath.Glob(physicalPattern(pattern))
 	if err != nil {
 		return nil, fmt.Errorf("error expanding pattern: %w", err)
 	}
@@ -185,7 +211,6 @@ func collectVideosFromPattern(pattern string) ([]videoFile, error) {
 	}
 
 	var allFiles []videoFile
-	seen := make(map[string]bool)
 	for _, match := range matches {
 		// Like a shell, "*" doesn't reach dotfiles (AppleDouble "._clip.mov"
 		// sidecars, .Trashes): only a pattern whose last element starts with "."
@@ -199,13 +224,7 @@ func collectVideosFromPattern(pattern string) ([]videoFile, error) {
 		}
 
 		if info.IsDir() {
-			dirFiles := findVideos(match)
-			for _, f := range dirFiles {
-				if !seen[f.path] {
-					seen[f.path] = true
-					allFiles = append(allFiles, f)
-				}
-			}
+			allFiles = append(allFiles, findVideos(match)...)
 			continue
 		}
 
@@ -217,17 +236,57 @@ func collectVideosFromPattern(pattern string) ([]videoFile, error) {
 		if err != nil {
 			continue
 		}
-		if !seen[absPath] {
-			seen[absPath] = true
-			allFiles = append(allFiles, videoFile{
-				path: absPath,
-				name: filepath.Base(match),
-			})
-		}
+		allFiles = append(allFiles, videoFile{
+			path: absPath,
+			name: filepath.Base(match),
+		})
 	}
 
 	if len(allFiles) == 0 {
 		return nil, fmt.Errorf("no video files found matching pattern: %s", pattern)
 	}
 	return allFiles, nil
+}
+
+// physicalDir returns dir spelled so that cleaning it as text (filepath.Clean,
+// Join, Dir, Abs) still names the directory the operating system resolves dir
+// to. Cleaning drops "x/.." as text, but when x is a symlink the system goes to
+// the parent of x's target, so a dir with a ".." element is made absolute and
+// has its symlinks resolved (filepath.EvalSymlinks). Any other dir is returned
+// as it is: dropping "." elements and doubled separators changes nothing.
+func physicalDir(dir string) (string, error) {
+	if !slices.Contains(strings.FieldsFunc(dir, isSeparator), "..") {
+		return dir, nil
+	}
+	// Abs would clean the working directory and dir together, so a leading ".."
+	// would undo a symlink in the working directory's own path.
+	if !filepath.IsAbs(dir) && filepath.VolumeName(dir) == "" && !os.IsPathSeparator(dir[0]) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		dir = wd + string(filepath.Separator) + dir
+	}
+	return filepath.EvalSymlinks(dir)
+}
+
+// physicalPattern applies physicalDir to the elements of pattern before its
+// first glob metacharacter, which filepath.Glob joins each match onto as text.
+// A directory that cannot be resolved is left as it is: Glob, which opens it as
+// the system does, then matches nothing in it.
+func physicalPattern(pattern string) string {
+	literal := pattern[:strings.IndexAny(pattern+"*", "*?[")]
+	cut := strings.LastIndexFunc(literal, isSeparator)
+	if cut < 0 {
+		return pattern
+	}
+	dir, err := physicalDir(pattern[:cut+1])
+	if err != nil || dir == pattern[:cut+1] {
+		return pattern
+	}
+	return filepath.Join(dir, pattern[cut+1:])
+}
+
+func isSeparator(r rune) bool {
+	return r < utf8.RuneSelf && os.IsPathSeparator(uint8(r))
 }

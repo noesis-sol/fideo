@@ -22,7 +22,7 @@ func TestFinishInPlaceKeepsReencodeWhenUnsure(t *testing.T) {
 	tmp := tempOutputPath(src, src)
 	writeSized(t, tmp, 100, 't')
 
-	if _, err := finishInPlace(tmp, src, src); err != nil {
+	if _, err := finishInPlace(tmp, src, src, false); err != nil {
 		t.Fatalf("finishInPlace: %v", err)
 	}
 	got, err := os.ReadFile(src)
@@ -59,5 +59,27 @@ func denyStatOfNewFiles(t *testing.T, dir string) {
 	defer os.Remove(probe)
 	if _, err := os.Stat(probe); err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Skipf("a file created under the ACL is still stat-able here (err=%v)", err)
+	}
+}
+
+// TestSameDestinationWhenOneCannotBeLookedUp pins the rule for sameDestination:
+// Clip.mp4 and clip.mp4 are one name on a case-insensitive filesystem, and a
+// file at that name which cannot be looked up must not make them two. Read as
+// two, both conversions would be let through onto one file.
+func TestSameDestinationWhenOneCannotBeLookedUp(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "Clip.mov")
+	writeSized(t, src, 200, 's')
+	if !sameFile(src, filepath.Join(dir, "clip.mov")) {
+		t.Skip("this filesystem keeps Clip.mov and clip.mov apart")
+	}
+	a, b := filepath.Join(dir, "Clip.mp4"), filepath.Join(dir, "clip.mp4")
+	if !sameDestination(a, b, src) {
+		t.Fatal("with nothing at the destination, Clip.mp4 and clip.mp4 should be one destination here")
+	}
+	denyStatOfNewFiles(t, dir)
+	writeSized(t, b, 300, 'n')
+	if !sameDestination(a, b, src) {
+		t.Error("a destination that cannot be looked up made Clip.mp4 and clip.mp4 two destinations")
 	}
 }

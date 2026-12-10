@@ -55,6 +55,9 @@ var ipProperties = []ipProperty{
 	{"ReportMatchesDisk",
 		"What the worker reports is what is on disk: done means the destination holds the complete re-encode (with a note, the untouched source), and an error or a cancel means the source is untouched.",
 		"fideo says done over a missing file, or reports a failure after it has already replaced the source."},
+	{"NewcomerSurvives",
+		"A file that another program puts at an --overwrite --format destination during the encode is still there, unchanged, when the worker ends, unless the user chose Overwrite for that destination.",
+		"A video the user was never asked about is replaced, and the source is deleted as well."},
 }
 
 // ipScenario is one --overwrite encode of one file.
@@ -68,6 +71,8 @@ type ipScenario struct {
 	destOld bool        // a different video already sits at the destination
 	planted string      // what sits at the scratch path beforehand: "", "file" or "symlink"
 	linked  bool        // the source is a symlink to a video in another directory
+	agreed  bool        // the user chose Overwrite at the prompt for the file at the destination
+	arrives bool        // another program writes a file at the destination once ffmpeg has started
 }
 
 var ipScenarios = []ipScenario{
@@ -78,8 +83,11 @@ var ipScenarios = []ipScenario{
 	{name: "cancelled mid-encode", src: "clip.mp4", srcMode: 0o600, encode: "hang"},
 	{name: "--format mp4 converts clip.mov", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok"},
 	{name: "--format mp4, the re-encode is no smaller", src: "clip.mov", format: "mp4", srcMode: 0o644, encode: "ok", bigger: true},
-	{name: "--format mp4 onto an existing clip.mp4", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", destOld: true},
-	{name: "--format mp4 onto an existing clip.mp4, ffmpeg fails", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "fail", destOld: true},
+	{name: "--format mp4 onto an existing clip.mp4", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", destOld: true, agreed: true},
+	{name: "--format mp4 onto an existing clip.mp4, ffmpeg fails", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "fail", destOld: true, agreed: true},
+	{name: "--format mp4, a clip.mp4 arrives mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", arrives: true},
+	{name: "--format mp4, a clip.mp4 arrives mid-encode, ffmpeg fails", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "fail", arrives: true},
+	{name: "--format mp4 onto an agreed clip.mp4, rewritten mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", destOld: true, agreed: true, arrives: true},
 	{name: "--format mp4, cancelled mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "hang"},
 	{name: "--format mp4 on CLIP.MP4", src: "CLIP.MP4", format: "mp4", srcMode: 0o600, encode: "ok"},
 	{name: "a crashed run's scratch file is in the way", src: "clip.mp4", srcMode: 0o600, encode: "ok", planted: "file"},
@@ -194,6 +202,13 @@ func (ipShim) Lstat(name string) (os.FileInfo, error) {
 	return os.Lstat(name)
 }
 
+func (ipShim) Link(oldname, newname string) error {
+	if err := ipBefore(newname, fmt.Sprintf("os.Link(%s, %s)", filepath.Base(oldname), filepath.Base(newname))); err != nil {
+		return err
+	}
+	return os.Link(oldname, newname)
+}
+
 func (ipShim) Chmod(name string, mode os.FileMode) error {
 	if err := ipBefore(name, fmt.Sprintf("os.Chmod(%s, %04o)", filepath.Base(name), mode)); err != nil {
 		return err
@@ -225,7 +240,7 @@ func (ipShim) OpenFile(name string, flag int, perm os.FileMode) (*os.File, error
 var ipOSCall = regexp.MustCompile(`\bos\.([A-Z]\w*)\(`)
 
 // ipIntercepted are the os calls ipShim has a method for.
-var ipIntercepted = map[string]bool{"Remove": true, "Rename": true, "Stat": true, "Lstat": true, "Chmod": true, "Chtimes": true, "OpenFile": true}
+var ipIntercepted = map[string]bool{"Remove": true, "Rename": true, "Link": true, "Stat": true, "Lstat": true, "Chmod": true, "Chtimes": true, "OpenFile": true}
 
 // ipReadOnly are the os calls in encode.go that the runs leave alone: SameFile
 // compares two results of Stat, and ReadFile reads /sys for --hw.
@@ -290,6 +305,25 @@ type ipWorld struct {
 	srcBytes []byte
 	enc      []byte            // the complete re-encode, as the stand-in ffmpeg writes it
 	others   map[string]ipFile // every other file, by path
+	arrived  bool              // the newcomer was written at dest during the encode
+}
+
+// ipNewcomer is what another program writes at the destination mid-encode.
+var ipNewcomer = ipFile{[]byte("a video another program put at the destination during the encode"), 0o644}
+
+// arrive stands in for another program writing a file at the destination while
+// ffmpeg runs. It is not a file operation of fideo's, so the run does not count it.
+func (w *ipWorld) arrive(t *testing.T) {
+	if err := os.WriteFile(w.dest, ipNewcomer.bytes, ipNewcomer.mode); err != nil {
+		t.Errorf("writing the newcomer: %v", err)
+		return
+	}
+	if err := os.Chmod(w.dest, ipNewcomer.mode); err != nil {
+		t.Errorf("writing the newcomer: %v", err)
+		return
+	}
+	w.others[w.dest] = ipNewcomer
+	w.arrived = true
 }
 
 type ipFile struct {
@@ -309,7 +343,7 @@ const (
 // -y, it truncates the output file it is given and keeps that file's mode.
 var ipStubs = map[string]string{
 	"ffprobe": `#!/bin/sh
-printf 'codec_name=h264\nwidth=64\nheight=64\nduration=1.000000\nbit_rate=1000\nduration=1.000000\n'
+printf '{"streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 64, "height": 64, "duration": "1.000000"}], "format": {"bit_rate": "1000", "duration": "1.000000"}}\n'
 `,
 	"ffmpeg": `#!/bin/sh
 prev=
@@ -377,6 +411,7 @@ func ipBuild(t *testing.T, sc ipScenario, dir string) (*ipWorld, model) {
 	m.config = cfg
 	m.videoService = newVideoService(cfg)
 	m.files[0].outPath = m.resolveOutputPath(0) // as fillSlots does
+	m.files[0].overwriteAgreed = sc.agreed      // as startFile does
 	w.dest = m.files[0].outPath
 
 	if sc.destOld {
@@ -429,6 +464,10 @@ func ipExecute(t *testing.T, sc ipScenario, base string, crashAt, failAt int) ip
 		switch msg := msg.(type) {
 		case processingStartMsg:
 			r.note("ffmpeg (a stand-in) has started, writing the scratch file")
+			if sc.arrives {
+				w.arrive(t)
+				r.note("another program writes %s", filepath.Base(w.dest))
+			}
 			if sc.encode == "hang" {
 				r.note("the user cancels")
 				cancel()
@@ -510,6 +549,8 @@ func (w *ipWorld) what(path string) string {
 		content = fmt.Sprintf("a partial re-encode (%d of %d bytes)", len(b), len(w.enc))
 	case len(b) == 0:
 		content = "an empty file"
+	case bytes.Equal(b, ipNewcomer.bytes):
+		content = "the file that arrived during the encode"
 	case known && bytes.Equal(b, other.bytes):
 		content = "what it held at the start"
 	case strings.HasPrefix(string(b), "another video"):
@@ -564,6 +605,10 @@ func (w *ipWorld) check(t *testing.T, report tea.Msg, crashed, faulted bool) map
 	if !original && !replaced {
 		fail("VideoSurvives", "neither the original nor a complete re-encode is left: %s is %s, and %s is %s",
 			srcName, w.what(w.src), destName, w.what(w.dest))
+	}
+
+	if w.arrived && !w.sc.agreed && !bytes.Equal(ipRead(w.dest), ipNewcomer.bytes) {
+		fail("NewcomerSurvives", "%s arrived during the encode and is now %s", destName, w.what(w.dest))
 	}
 
 	for path, f := range w.others {

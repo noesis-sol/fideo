@@ -9,45 +9,86 @@ import (
 	"github.com/google/go-cmp/cmp"
 )
 
-// TestParseProbeOutput covers ffprobe parsing, including the audio-only fix: a
-// source with no video stream is refused with a clear error instead of being
-// handed to ffmpeg to fail on the scale filter.
+// TestParseProbeOutput covers ffprobe parsing: the displayed fields come from
+// the first video stream that is not cover art, every real video, audio and
+// subtitle stream is listed for the encode to carry, and a source with no video
+// stream is refused with a clear error instead of being handed to ffmpeg to
+// fail on the scale filter.
 func TestParseProbeOutput(t *testing.T) {
 	tests := []struct {
 		name    string
 		out     string
 		want    videoMetadata
-		wantErr bool
+		wantErr string
 	}{
 		{
-			"stream then format; first positive duration wins",
-			"codec_name=h264\nwidth=1920\nheight=1080\nduration=12.5\nbit_rate=4000000\nduration=12.6\n",
-			videoMetadata{codec: "h264", width: "1920", height: "1080", bitrate: "4000000", duration: 12.5}, false,
+			"stream duration wins over the format's",
+			`{"streams": [{"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080, "duration": "12.5"}],
+			  "format": {"bit_rate": "4000000", "duration": "12.6"}}`,
+			videoMetadata{codec: "h264", width: "1920", height: "1080", bitrate: "4000000", duration: 12.5,
+				streams: []sourceStream{{0, videoStream, "h264"}}}, "",
 		},
 		{
-			"N/A stream duration falls through to the format duration",
-			"codec_name=vp9\nwidth=1280\nheight=720\nduration=N/A\nbit_rate=N/A\nduration=30.0\n",
-			videoMetadata{codec: "vp9", width: "1280", height: "720", bitrate: "N/A", duration: 30}, false,
+			"missing stream duration and bit rate fall through",
+			`{"streams": [{"index": 0, "codec_type": "video", "codec_name": "vp9", "width": 1280, "height": 720}],
+			  "format": {"duration": "30.0"}}`,
+			videoMetadata{codec: "vp9", width: "1280", height: "720", bitrate: "N/A", duration: 30,
+				streams: []sourceStream{{0, videoStream, "vp9"}}}, "",
 		},
-		{"audio-only source has no video stream", "bit_rate=128000\nduration=200.0\n", videoMetadata{}, true},
-		{"empty output", "", videoMetadata{}, true},
+		{
+			"every audio, subtitle and real video stream is listed",
+			`{"streams": [
+			  {"index": 0, "codec_type": "video", "codec_name": "h264", "width": 1920, "height": 1080},
+			  {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+			  {"index": 2, "codec_type": "audio", "codec_name": "ac3"},
+			  {"index": 3, "codec_type": "subtitle", "codec_name": "subrip"},
+			  {"index": 4, "codec_type": "video", "codec_name": "h264", "width": 320, "height": 240}],
+			  "format": {"bit_rate": "1000", "duration": "4.0"}}`,
+			videoMetadata{codec: "h264", width: "1920", height: "1080", bitrate: "1000", duration: 4,
+				streams: []sourceStream{{0, videoStream, "h264"}, {1, audioStream, "aac"}, {2, audioStream, "ac3"},
+					{3, subtitleStream, "subrip"}, {4, videoStream, "h264"}}}, "",
+		},
+		{
+			"cover art, data tracks and attachments are not listed",
+			`{"streams": [
+			  {"index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 600, "disposition": {"attached_pic": 1}},
+			  {"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080},
+			  {"index": 2, "codec_type": "audio", "codec_name": "aac"},
+			  {"index": 3, "codec_type": "data", "codec_name": "bin_data"},
+			  {"index": 4, "codec_type": "attachment", "codec_name": "ttf"}],
+			  "format": {"bit_rate": "1000", "duration": "4.0"}}`,
+			videoMetadata{codec: "hevc", width: "1920", height: "1080", bitrate: "1000", duration: 4,
+				streams: []sourceStream{{1, videoStream, "hevc"}, {2, audioStream, "aac"}}}, "",
+		},
+		{
+			"audio-only source has no video stream",
+			`{"streams": [{"index": 0, "codec_type": "audio", "codec_name": "aac"}], "format": {"duration": "200.0"}}`,
+			videoMetadata{}, "no video stream",
+		},
+		{
+			"cover art alone is not a video stream",
+			`{"streams": [{"index": 0, "codec_type": "audio", "codec_name": "aac"},
+			  {"index": 1, "codec_type": "video", "codec_name": "png", "width": 600, "height": 600, "disposition": {"attached_pic": 1}}]}`,
+			videoMetadata{}, "no video stream",
+		},
+		{"empty output", "", videoMetadata{}, "unreadable ffprobe output"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := parseProbeOutput([]byte(tt.out))
-			if tt.wantErr {
+			if tt.wantErr != "" {
 				if err == nil {
 					t.Fatalf("parseProbeOutput(%q) = %+v, want an error", tt.out, got)
 				}
-				if !strings.Contains(err.Error(), "no video stream") {
-					t.Errorf("error %q should say there is no video stream", err)
+				if !strings.Contains(err.Error(), tt.wantErr) {
+					t.Errorf("error %q should say %q", err, tt.wantErr)
 				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("parseProbeOutput(%q) unexpected error: %v", tt.out, err)
 			}
-			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(videoMetadata{})); diff != "" {
+			if diff := cmp.Diff(tt.want, got, cmp.AllowUnexported(videoMetadata{}, sourceStream{})); diff != "" {
 				t.Errorf("parseProbeOutput mismatch (-want +got):\n%s", diff)
 			}
 		})

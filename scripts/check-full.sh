@@ -21,3 +21,7 @@ scripts/verify-batch.sh
 # the real --overwrite worker, killed before and failing at every file operation
 printf '%s\n' 'SUITE: exhaustive --overwrite check'
 scripts/verify-inplace.sh
+
+# which file every encode writes, over every small directory of awkward names and spellings
+printf '%s\n' 'SUITE: exhaustive output-destination check'
+scripts/verify-destinations.sh

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -144,7 +145,12 @@ func createScratch(tmp string) error {
 // no smaller than the source is not worth the generation loss, so tmp is
 // discarded, src is kept untouched, and the returned note says why. A format
 // conversion is applied whatever its size: the user asked for the new container.
-func finishInPlace(tmp, dest, src string) (note string, err error) {
+//
+// agreed says the user chose Overwrite at the prompt for a file that was at dest
+// when the encode started. Without it, a conversion's dest was free then, so a
+// file there now arrived during the encode and nobody agreed to replace it: it
+// is left alone, as is src, and the error says so.
+func finishInPlace(tmp, dest, src string, agreed bool) (note string, err error) {
 	if sameFile(dest, src) {
 		ti, terr := os.Stat(tmp)
 		si, serr := os.Stat(src)
@@ -158,8 +164,21 @@ func finishInPlace(tmp, dest, src string) (note string, err error) {
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("failed to replace original: %w", err)
 	}
-	if err := os.Rename(tmp, dest); err != nil {
+	// dest == src compares names on purpose: a plain --overwrite lands on the
+	// source's own name, and must not depend on a lookup. A dest that is another
+	// name of the source (a link to it) is the source too, which --overwrite
+	// already agreed to replace.
+	if dest == src || agreed || sameFile(dest, src) {
+		err = os.Rename(tmp, dest)
+	} else {
+		err = renameNoReplace(tmp, dest)
+	}
+	if err != nil {
 		_ = os.Remove(tmp)
+		if errors.Is(err, fs.ErrExist) {
+			return "", fmt.Errorf("kept %s: %s appeared during the encode, and was left alone",
+				filepath.Base(src), filepath.Base(dest))
+		}
 		return "", fmt.Errorf("failed to replace original: %w", err)
 	}
 	// Asked after the rename, of the filesystem: dest and src can be one file
@@ -169,6 +188,31 @@ func finishInPlace(tmp, dest, src string) (note string, err error) {
 		_ = os.Remove(src)
 	}
 	return "", nil
+}
+
+// renameNoReplace moves tmp to dest only while nothing is at dest, and fails
+// with an error matching fs.ErrExist otherwise. A hard link fails when its name
+// is taken, so os.Link checks and claims dest in one step; tmp, now a second
+// name of the same file, is then removed. Filesystems without hard links (FAT,
+// exFAT, some network shares) refuse the link: there dest is looked up first and
+// then renamed onto, and a file that arrives between the two is replaced. A
+// lookup that fails is not taken to mean dest is free.
+func renameNoReplace(tmp, dest string) error {
+	err := os.Link(tmp, dest)
+	if err == nil {
+		_ = os.Remove(tmp) // a hidden scratch name left behind is ignored by scans
+		return nil
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
+		if err == nil {
+			err = fs.ErrExist
+		}
+		return &fs.PathError{Op: "rename", Path: dest, Err: err}
+	}
+	return os.Rename(tmp, dest)
 }
 
 // copyFileAttrs gives dst the permission bits and access/modification times of
@@ -222,6 +266,20 @@ func sameFile(a, b string) bool {
 	return os.SameFile(ai, bi)
 }
 
+// sameEntry reports whether a and b are known to name one directory entry: a
+// symlink itself (os.Lstat) rather than the file it points to.
+func sameEntry(a, b string) bool {
+	ai, err := os.Lstat(a)
+	if err != nil {
+		return false
+	}
+	bi, err := os.Lstat(b)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(ai, bi)
+}
+
 // distinctFiles reports whether a and b are known to name two separate existing
 // files. It is false when either cannot be looked up.
 func distinctFiles(a, b string) bool {
@@ -249,18 +307,19 @@ func (m model) resolveOutputPath(idx int) string {
 		return inPlaceDest(m.files[idx].path, m.config.outputFormat)
 	}
 	base := getOutputPath(m.files[idx].path, m.config.outputFormat)
-	// Compare case-insensitively: macOS (APFS/HFS+) and Windows treat paths that
-	// differ only in case as the SAME file, so two inputs whose stems differ only
-	// in case (A.mp4 / a.mov) would otherwise each "claim" what is really one
-	// physical output. Lowercasing the keys is also correct on case-sensitive
-	// Linux (it only over-disambiguates the rare case-only-difference pair).
-	claimed := make(map[string]bool)
+	// A name is taken when it may be one file with another file's output, which
+	// only the filesystem can say (sameDestination): A.mp4 and a.mov share
+	// out_a.mp4 on a case-insensitive filesystem, and so do two sources named
+	// through two spellings of one directory.
+	var claimed []string
 	for j := range m.files {
 		if j != idx && m.files[j].outPath != "" {
-			claimed[strings.ToLower(m.files[j].outPath)] = true
+			claimed = append(claimed, m.files[j].outPath)
 		}
 	}
-	taken := func(p string) bool { return claimed[strings.ToLower(p)] }
+	taken := func(p string) bool {
+		return slices.ContainsFunc(claimed, func(c string) bool { return sameDestination(p, c, m.files[idx].path) })
+	}
 	if !taken(base) {
 		return base
 	}
@@ -301,6 +360,7 @@ func (vs *videoService) ffmpegArgs(inputPath, outputPath string, meta videoMetad
 	// Hardware-accelerated decode flags must precede -i to apply to the input.
 	args := decodeArgs(meta, runtime.GOOS)
 	args = append(args, "-i", safeArgPath(inputPath))
+	args = append(args, planStreams(meta.streams, p).args...)
 	args = append(args, p.video(vs.config, threads)...)
 	args = append(args, "-vf", scaleFilter(vs.config.resolution))
 	// Force 8-bit 4:2:0 output. Left to the source's pixel format, a 10-bit HDR
@@ -654,6 +714,10 @@ type containerProfile struct {
 	audio    func(c compressionConfig) []string
 	muxFlags []string
 	allowsHW bool
+	// subtitle returns the codec argument that carries a source subtitle of
+	// the given codec into this container ("copy" to keep it as it is), or false
+	// when the container cannot hold it. nil means no subtitles at all.
+	subtitle func(codec string) (string, bool)
 }
 
 // profileFor returns the encoding profile for a container extension. Unknown
@@ -664,17 +728,99 @@ func profileFor(container string) containerProfile {
 	case "webm":
 		// WebM only accepts VP8/VP9/AV1 video + Vorbis/Opus audio, so H.264
 		// (including the h264_videotoolbox HW encoder) is never usable here.
-		return containerProfile{video: vp9Video, audio: opusAudio, allowsHW: false}
+		return containerProfile{video: vp9Video, audio: opusAudio, allowsHW: false, subtitle: textAs("webvtt")}
 	case "mp4", "mov", "m4v":
 		// +faststart moves the moov atom to the front for progressive playback;
 		// it is only valid for the ISO-BMFF (MP4/MOV) family.
 		return containerProfile{
 			video: h264Video, audio: aacAudio,
 			muxFlags: []string{"-movflags", "+faststart"}, allowsHW: true,
+			subtitle: textAs("mov_text"),
 		}
-	default: // mkv and any unknown container
+	case "mkv":
+		return containerProfile{video: h264Video, audio: aacAudio, allowsHW: true, subtitle: matroskaSubtitle}
+	default: // avi and any unknown container: no subtitle stream ffmpeg can write
 		return containerProfile{video: h264Video, audio: aacAudio, allowsHW: true}
 	}
+}
+
+// textSubtitleCodecs are the text subtitle codecs ffmpeg can convert to the
+// text format of each container. Bitmap subtitles (hdmv_pgs_subtitle,
+// dvd_subtitle, dvb_subtitle) are pictures and cannot become text.
+var textSubtitleCodecs = map[string]bool{
+	"subrip": true, "ass": true, "ssa": true, "mov_text": true, "webvtt": true, "text": true,
+}
+
+// textAs is a container's subtitle rule when its one subtitle format is a
+// text format (mov_text for MP4/MOV, webvtt for WebM): a text subtitle is
+// converted to it, a bitmap one cannot go in.
+func textAs(codec string) func(string) (string, bool) {
+	return func(source string) (string, bool) {
+		return codec, textSubtitleCodecs[source]
+	}
+}
+
+// matroskaSubtitleCodecs are the subtitle codecs the Matroska muxer takes as
+// they are, bitmaps included.
+var matroskaSubtitleCodecs = map[string]bool{
+	"subrip": true, "ass": true, "ssa": true, "webvtt": true,
+	"hdmv_pgs_subtitle": true, "dvd_subtitle": true, "dvb_subtitle": true,
+}
+
+// matroskaSubtitle copies a subtitle Matroska takes as it is, and converts any
+// other text subtitle (mov_text) to SubRip.
+func matroskaSubtitle(source string) (string, bool) {
+	if matroskaSubtitleCodecs[source] {
+		return "copy", true
+	}
+	return "srt", textSubtitleCodecs[source]
+}
+
+// streamPlan is how one encode treats the source's streams: the arguments that
+// select and encode them, and a description of each one the output container
+// cannot hold.
+type streamPlan struct {
+	args    []string
+	dropped []string
+}
+
+// planStreams carries every stream in streams into a container with profile p.
+// Each video and audio stream is encoded the way a lone one would be (-c:v,
+// -vf, -c:a and -af apply to every stream of their kind); each subtitle is
+// carried by p.subtitle, or dropped when p cannot hold it. A source with at
+// most one video and one audio stream and no subtitle gets no arguments:
+// ffmpeg's own selection then takes exactly those two, and leaves out cover
+// art and data tracks the same way.
+func planStreams(streams []sourceStream, p containerProfile) streamPlan {
+	count := map[streamKind]int{}
+	for _, st := range streams {
+		count[st.kind]++
+	}
+	if count[videoStream] <= 1 && count[audioStream] <= 1 && count[subtitleStream] == 0 {
+		return streamPlan{}
+	}
+	var plan streamPlan
+	subtitles, carried := 0, 0
+	for _, st := range streams {
+		mapArg := []string{"-map", "0:" + strconv.Itoa(st.index)}
+		if st.kind != subtitleStream {
+			plan.args = append(plan.args, mapArg...)
+			continue
+		}
+		subtitles++
+		codec, ok := "", false
+		if p.subtitle != nil {
+			codec, ok = p.subtitle(st.codec)
+		}
+		if !ok {
+			plan.dropped = append(plan.dropped, fmt.Sprintf("subtitle track %d (%s)", subtitles, st.codec))
+			continue
+		}
+		plan.args = append(plan.args, mapArg...)
+		plan.args = append(plan.args, "-c:s:"+strconv.Itoa(carried), codec)
+		carried++
+	}
+	return plan
 }
 
 // h264Video returns the H.264 video arguments, preferring the resolved hardware
@@ -849,6 +995,17 @@ func firstLine(s string) string {
 	return strings.TrimSpace(line)
 }
 
+// dropNote says which of the source's streams the container of dest cannot
+// hold, or "" when every one is carried.
+func dropNote(meta videoMetadata, dest string) string {
+	container := containerOf(dest)
+	dropped := planStreams(meta.streams, profileFor(container)).dropped
+	if len(dropped) == 0 {
+		return ""
+	}
+	return container + " cannot hold " + strings.Join(dropped, ", ")
+}
+
 // processFile spawns a worker goroutine that probes the input, runs ffmpeg, and
 // streams progress/done/error/cancel messages back to the Bubble Tea program.
 // The worker holds no reference to the model — only the snapshotted path,
@@ -878,6 +1035,7 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 	// write one file), so they go to a scratch temp that is renamed over the source
 	// only after a clean encode. Non-in-place encodes write the out_ file directly.
 	inPlace := m.config.inPlace
+	agreed := m.files[idx].overwriteAgreed
 	output := finalDest
 	if inPlace {
 		output = tempOutputPath(finalDest, path)
@@ -913,6 +1071,20 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 			return
 		}
 		vs.send(videoInfoMsg{idx: idx, info: vs.formatVideoInfo(path, meta)})
+
+		// A stream the output container cannot hold would be lost. Replacing the
+		// original would lose it for good, so the original is kept; an out_ copy
+		// goes ahead without it and its row says so. The start goes first because
+		// the batch counts a file as running from its processingStartMsg.
+		var leftOut string
+		if dropped := dropNote(meta, finalDest); dropped != "" {
+			if inPlace {
+				vs.send(processingStartMsg{idx: idx})
+				vs.send(doneMsg{idx: idx, note: "kept original: " + dropped})
+				return
+			}
+			leftOut = "left out: " + dropped
+		}
 
 		if inPlace {
 			if err := createScratch(output); err != nil {
@@ -991,7 +1163,7 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 		// (dropping a source a format change left under its old name) — or keep
 		// the source when recompressing it didn't make it smaller.
 		if inPlace {
-			note, err := finishInPlace(output, finalDest, path)
+			note, err := finishInPlace(output, finalDest, path, agreed)
 			if err != nil {
 				vs.send(errorMsg{idx: idx, err: err})
 				return
@@ -1004,7 +1176,7 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 		}
 
 		vs.send(outputInfoMsg{idx: idx, info: vs.getVideoInfo(ctx, finalDest)})
-		vs.send(doneMsg{idx: idx})
+		vs.send(doneMsg{idx: idx, note: leftOut})
 	}()
 
 	return nil

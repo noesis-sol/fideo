@@ -23,14 +23,16 @@ type ipMutant struct {
 	new    string
 }
 
-const ipRenameStep = "\tif err := os.Rename(tmp, dest); err != nil {\n\t\t_ = os.Remove(tmp)\n\t\treturn \"\", fmt.Errorf(\"failed to replace original: %w\", err)\n\t}"
+const ipPlaceStep = "\tif dest == src || agreed || sameFile(dest, src) {\n\t\terr = os.Rename(tmp, dest)\n\t} else {\n\t\terr = renameNoReplace(tmp, dest)\n\t}"
+
+const ipPlaceFailed = "\t\treturn \"\", fmt.Errorf(\"failed to replace original: %w\", err)\n\t}\n\t// Asked after the rename"
 
 const ipFailedEncodeCleanup = "\t\t\t_ = os.Remove(output)\n\t\t\tvs.send(errorMsg{idx: idx, err: errors.New(errMsg)})"
 
 var ipMutants = []ipMutant{
 	{name: "finishInPlace drops the source before the re-encode is in place", breaks: "VideoSurvives",
-		old: ipRenameStep,
-		new: "\tif dest != src {\n\t\t_ = os.Remove(src)\n\t}\n" + ipRenameStep},
+		old: ipPlaceStep,
+		new: "\tif dest != src {\n\t\t_ = os.Remove(src)\n\t}\n" + ipPlaceStep},
 	{name: "a failed encode removes the source, not the scratch file", breaks: "VideoSurvives",
 		old: ipFailedEncodeCleanup,
 		new: strings.Replace(ipFailedEncodeCleanup, "os.Remove(output)", "os.Remove(path)", 1)},
@@ -56,8 +58,14 @@ var ipMutants = []ipMutant{
 		old: "\tif distinctFiles(dest, src) {\n\t\t_ = os.Remove(src)",
 		new: "\tif !sameFile(dest, src) {\n\t\t_ = os.Remove(src)"},
 	{name: "an encode that could not be swapped in is reported done", breaks: "ReportMatchesDisk",
-		old: ipRenameStep,
-		new: strings.Replace(ipRenameStep, "return \"\", fmt.Errorf(\"failed to replace original: %w\", err)", "return \"\", nil", 1)},
+		old: ipPlaceFailed,
+		new: strings.Replace(ipPlaceFailed, "return \"\", fmt.Errorf(\"failed to replace original: %w\", err)", "return \"\", nil", 1)},
+	{name: "finishInPlace renames over a destination nobody agreed to replace", breaks: "NewcomerSurvives",
+		old: "\tif dest == src || agreed || sameFile(dest, src) {\n\t\terr = os.Rename(tmp, dest)",
+		new: "\tif true {\n\t\terr = os.Rename(tmp, dest)"},
+	{name: "renameNoReplace renames without looking when the link is refused", breaks: "NewcomerSurvives",
+		old: "\tif _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {",
+		new: "\tif _, err := os.Lstat(dest); false && !errors.Is(err, fs.ErrNotExist) {"},
 }
 
 // TestInPlaceMutants needs FIDEO_INPLACE_MUTANTS=1 (scripts/verify-inplace.sh

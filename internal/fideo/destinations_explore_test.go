@@ -2,13 +2,16 @@
 
 package fideo
 
-// Which file an encode writes is decided from file names: resolveOutputPath,
-// inPlaceDest, tempOutputPath, markInPlaceCollisions, sameDestination and the
-// overwrite prompt's clobbersOtherFile. This check lays out every small
-// directory drawn from dsNames (shared stems, case variants, names that look
-// like fideo's own outputs, one name in two Unicode forms) on the real
-// filesystem, runs a batch over it through the real handlers, and tests where
-// the encodes wrote against the properties in dsProperties.
+// Which file an encode writes is decided from file names: createModelFromPaths,
+// resolveOutputPath, inPlaceDest, tempOutputPath, markInPlaceCollisions,
+// sameDestination and the overwrite prompt's clobbersOtherFile. This check lays
+// out every small directory drawn from dsNames (shared stems, case variants,
+// names that look like fideo's own outputs, one name in two Unicode forms, ß and
+// SS) on the real filesystem, names its videos on a command line in one spelling
+// or in several (relative, through a symlinked directory, after a ".." that
+// follows a symlink, one video twice), runs a batch over them through the real
+// handlers, and tests where the encodes wrote against the properties in
+// dsProperties.
 //
 // The worker is a stand-in plugged in through model.launch: once the handler
 // that launched it has returned, it writes a marked file where ffmpeg would,
@@ -45,6 +48,9 @@ var dsProperties = []dsProperty{
 	{"EveryVideoKept",
 		"With --overwrite, every selected video is still on disk complete when the batch ends: its original, or its own re-encode. Two sources that share a destination are both refused.",
 		"A video is replaced by another video's re-encode and is gone."},
+	{"RowPerNamedFile",
+		"Each video the command line names is one row, and each row's path is that video, however the command line spells it.",
+		"One video is encoded twice, or fideo encodes (with --overwrite, replaces) a file the user never named."},
 }
 
 const (
@@ -54,13 +60,16 @@ const (
 
 // dsNames is what a directory is drawn from. Each name is there for a reason:
 // a shared stem, a case variant, a name that looks like the suffix
-// resolveOutputPath adds, a name that looks like an output, and one stem in the
-// two forms Unicode allows, which some filesystems treat as one name.
+// resolveOutputPath adds, a name that looks like an output, one stem in the
+// two forms Unicode allows, which some filesystems treat as one name, and ß and
+// SS, which a case-insensitive filesystem may treat as one name although
+// strings.ToLower keeps them apart.
 var dsNames = []string{
 	"a.mp4", "a.mov", "a.mkv", "a.MP4", "A.mov",
 	"a_mov.mp4",
 	"out_a.mp4", "out_a_mov.mp4",
 	dsNFC + ".mp4", dsNFC + ".mov", dsNFD + ".mov", dsNFD + ".mkv",
+	"ß.mov", "SS.mkv",
 }
 
 // dsShow spells a name so that the two forms of é can be told apart.
@@ -69,10 +78,11 @@ func dsShow(name string) string {
 	return strings.ReplaceAll(name, dsNFD, "é[e + accent]")
 }
 
-// dsBatch is one batch: a directory, a selection, the flags, and how the user
-// answers every overwrite prompt.
+// dsBatch is one batch: a directory, how the command line spells its videos, a
+// selection, the flags, and how the user answers every overwrite prompt.
 type dsBatch struct {
 	names     []string // the directory's videos, in row order
+	mixed     bool     // spelled as dsWork.spell says; otherwise each by its absolute path
 	selected  []bool
 	format    string // --format, "" for none
 	inPlace   bool   // --overwrite
@@ -81,7 +91,56 @@ type dsBatch struct {
 }
 
 func (b dsBatch) key() string {
-	return fmt.Sprintf("%q %v format=%q inPlace=%v slots=%d overwrite=%v", b.names, b.selected, b.format, b.inPlace, b.slots, b.overwrite)
+	return fmt.Sprintf("%q mixed=%v %v format=%q inPlace=%v slots=%d overwrite=%v", b.names, b.mixed, b.selected, b.format, b.inPlace, b.slots, b.overwrite)
+}
+
+// dsWork is a directory of videos and the other ways a command line can reach
+// it: a relative path, a symlink to it, and a symlink to a directory inside it,
+// after which ".." is the directory itself, while cleaning the path as text
+// gives the directory around the link.
+type dsWork struct {
+	dir  string // absolute, as t.TempDir spells it
+	rel  string // dir, relative to the working directory
+	link string // a symlink to dir
+	up   string // a symlink to dir/sub
+}
+
+// newDsWork makes root/v, root/link -> v and root/up -> v/sub. root is
+// rel, relative to the working directory.
+func newDsWork(root, rel string) (dsWork, error) {
+	w := dsWork{dir: filepath.Join(root, "v"), rel: filepath.Join(rel, "v"), link: filepath.Join(root, "link"), up: filepath.Join(root, "up")}
+	if err := os.MkdirAll(filepath.Join(w.dir, "sub"), 0o755); err != nil {
+		return w, err
+	}
+	if err := os.Symlink("v", w.link); err != nil {
+		return w, err
+	}
+	return w, os.Symlink(filepath.Join("v", "sub"), w.up)
+}
+
+// args are the command-line arguments that name names. In one spelling each is
+// its absolute path. Mixed, the rows are named in turn relative, through the
+// symlink to the directory, and after up/.., and the first is named again by
+// its absolute path.
+func (w dsWork) args(names []string, mixed bool) []string {
+	var args []string
+	sep := string(filepath.Separator)
+	for k, name := range names {
+		switch {
+		case !mixed:
+			args = append(args, filepath.Join(w.dir, name))
+		case k%3 == 0:
+			args = append(args, filepath.Join(w.rel, name))
+		case k%3 == 1:
+			args = append(args, filepath.Join(w.link, name))
+		default:
+			args = append(args, w.up+sep+".."+sep+name) // not Join, which would clean it
+		}
+	}
+	if mixed {
+		args = append(args, filepath.Join(w.dir, names[0]))
+	}
+	return args
 }
 
 func (b dsBatch) describe() string {
@@ -106,7 +165,11 @@ func (b dsBatch) describe() string {
 	if b.overwrite {
 		answer = "Overwrite"
 	}
-	return fmt.Sprintf("%s | %s | %d at a time | the user answers %s to every prompt", strings.Join(rows, ", "), flags, b.slots, answer)
+	spelling := "each named by its absolute path"
+	if b.mixed {
+		spelling = "named relative, through a symlink to the directory, after a symlink and .., in turn, and the first again by its absolute path"
+	}
+	return fmt.Sprintf("%s | %s | %s | %d at a time | the user answers %s to every prompt", strings.Join(rows, ", "), spelling, flags, b.slots, answer)
 }
 
 // dsEncode is one encode the stand-in worker has started.
@@ -115,6 +178,7 @@ type dsEncode struct {
 	src     string
 	dest    string // the output file, or the --overwrite destination
 	scratch string // --overwrite only
+	agreed  bool   // launched by an Overwrite answer (videoFile.overwriteAgreed)
 }
 
 // dsState is a batch in progress.
@@ -203,7 +267,7 @@ func (st *dsState) what(path string) string { return st.say(st.held(path)) }
 // has returned. A handler that starts two files therefore never sees the first
 // one's output on disk when it decides about the second.
 func (st *dsState) launch(m model, idx int, _ context.Context, _ context.CancelFunc, _ int) tea.Cmd {
-	e := dsEncode{idx: idx, src: m.files[idx].path, dest: m.files[idx].outPath}
+	e := dsEncode{idx: idx, src: m.files[idx].path, dest: m.files[idx].outPath, agreed: m.files[idx].overwriteAgreed}
 	if e.dest == "" {
 		e.dest = m.resolveOutputPath(idx) // processFile's fallback
 	}
@@ -261,7 +325,7 @@ func (st *dsState) update(m model, msg tea.Msg) model {
 }
 
 // finish stands in for the rest of processFile and returns what it reports.
-func (st *dsState) finish(e dsEncode) doneMsg {
+func (st *dsState) finish(e dsEncode) tea.Msg {
 	written := e.dest
 	if st.b.inPlace {
 		written = e.scratch
@@ -278,9 +342,10 @@ func (st *dsState) finish(e dsEncode) doneMsg {
 		st.fail("OneWriterPerFile", "%s's encode replaces %s, which the encode of %s has already replaced",
 			st.show(e.src), st.show(e.dest), dsShow(st.b.names[at.k]))
 	}
-	note, err := finishInPlace(e.scratch, e.dest, e.src)
+	note, err := finishInPlace(e.scratch, e.dest, e.src, e.agreed)
 	if err != nil {
-		panic(fmt.Sprintf("finishInPlace(%s, %s, %s): %v", e.scratch, e.dest, e.src, err))
+		st.note("the encode of %s finishes; finishInPlace refuses: %v", st.show(e.src), err)
+		return errorMsg{idx: e.idx, err: err}
 	}
 	if note != "" {
 		st.note("the encode of %s finishes; finishInPlace keeps the file at %s (%s)", st.show(e.src), st.show(e.dest), note)
@@ -310,6 +375,9 @@ func dsLayout(dir string, names []string) (separate bool, err error) {
 	}
 	kept := 0
 	for _, e := range entries {
+		if e.IsDir() {
+			continue // dsWork's sub, which no batch lists
+		}
 		if slices.Contains(names, e.Name()) {
 			kept++
 			continue
@@ -334,34 +402,37 @@ func dsLayout(dir string, names []string) (separate bool, err error) {
 	if entries, err = os.ReadDir(dir); err != nil {
 		return false, err
 	}
-	return len(entries) == len(names), nil
+	files := slices.DeleteFunc(entries, func(e os.DirEntry) bool { return e.IsDir() })
+	return len(files) == len(names), nil
 }
 
 // dsRun lays b out in dir and runs it: enter, an answer to each prompt once it
 // has been up for promptSettle, and each encode finishing in the order they
 // started, with as many running side by side as the slots allow.
-func dsRun(b dsBatch, dir string) (res dsResult, err error) {
+func dsRun(b dsBatch, w dsWork) (res dsResult, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			err = fmt.Errorf("%s: %v", b.describe(), r)
 		}
 	}()
+	dir := w.dir
 	if separate, err := dsLayout(dir, b.names); err != nil || !separate {
 		return res, fmt.Errorf("%s: laying out the directory: separate=%v, %v", b.describe(), separate, err)
 	}
 	st := &dsState{b: b, dir: dir, now: time.Unix(0, 0), started: map[int]dsEncode{}, asked: map[int]bool{}, broken: map[string]string{}}
-	files := make([]videoFile, len(b.names))
-	for k, name := range b.names {
+	for _, name := range b.names {
 		st.paths = append(st.paths, filepath.Join(dir, name))
-		files[k] = videoFile{path: st.paths[k], name: name, selected: b.selected[k]}
 	}
 	cfg := testConfig()
 	cfg.maxConcurrent = b.slots
 	cfg.inPlace = b.inPlace
 	cfg.outputFormat = b.format
-	m := newModel(files)
+	m, ok := st.rows(w.args(b.names, b.mixed))
+	if !ok {
+		return dsResult{b: b, steps: st.steps, broken: st.broken}, nil
+	}
 	for k := range m.files {
-		m.files[k].selected = b.selected[k] // newModel selects a lone file
+		m.files[k].selected = b.selected[k] // createModelFromPaths selects every named file
 	}
 	m.config = cfg
 	m.videoService = newVideoService(cfg)
@@ -423,6 +494,28 @@ func dsRun(b dsBatch, dir string) (res dsResult, err error) {
 	return res, nil
 }
 
+// rows builds the model from args as Run does, and checks that its rows are the
+// directory's videos in order, each once.
+func (st *dsState) rows(args []string) (model, bool) {
+	st.note("the user runs fideo %s", strings.Join(args, " "))
+	m, err := createModelFromPaths(args)
+	if err != nil {
+		st.fail("RowPerNamedFile", "fideo refuses the command line: %v", err)
+		return m, false
+	}
+	if len(m.files) != len(st.b.names) {
+		st.fail("RowPerNamedFile", "%d videos are named and fideo lists %d rows", len(st.b.names), len(m.files))
+		return m, false
+	}
+	for k, f := range m.files {
+		if at := st.held(f.path); at.kind != "original" || at.k != k {
+			st.fail("RowPerNamedFile", "the row for %s has the path %s, which is %s", dsShow(st.b.names[k]), f.path, st.say(at))
+			return m, false
+		}
+	}
+	return m, true
+}
+
 // check tests the directory once the batch has ended.
 func (st *dsState) check() {
 	for k, name := range st.b.names {
@@ -471,7 +564,8 @@ func dsDirectories() [][]string {
 }
 
 // dsBatches returns every batch over names: each selection, with and without
-// --format mp4, with and without --overwrite, one at a time and all at once.
+// --format mp4, with and without --overwrite, in one spelling and mixed, one at
+// a time and all at once.
 // A directory of three has at least two selected: one selected file writes one
 // destination, so a second bystander adds nothing a directory of two lacks.
 // The answer to prompts is left to dsExplore.
@@ -490,9 +584,11 @@ func dsBatches(names []string) []dsBatch {
 		}
 		for _, format := range []string{"", "mp4"} {
 			for _, inPlace := range []bool{false, true} {
-				batches = append(batches, dsBatch{names: names, selected: selected, format: format, inPlace: inPlace, slots: 1})
-				if count > 1 {
-					batches = append(batches, dsBatch{names: names, selected: selected, format: format, inPlace: inPlace, slots: count})
+				for _, mixed := range []bool{false, true} {
+					batches = append(batches, dsBatch{names: names, mixed: mixed, selected: selected, format: format, inPlace: inPlace, slots: 1})
+					if count > 1 {
+						batches = append(batches, dsBatch{names: names, mixed: mixed, selected: selected, format: format, inPlace: inPlace, slots: count})
+					}
 				}
 			}
 		}
@@ -526,8 +622,18 @@ func dsExplore(t *testing.T) dsOutcome {
 			fatal = err
 		}
 	}
-	for range runtime.GOMAXPROCS(0) {
-		work := t.TempDir() // one directory per worker, which dsLayout resets
+	for n := range runtime.GOMAXPROCS(0) {
+		// One directory per worker, which dsLayout resets, under the working
+		// directory, so that it can be named relative.
+		rel := fmt.Sprintf("w%d", n)
+		root, err := filepath.Abs(rel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work, err := newDsWork(root, rel)
+		if err != nil {
+			t.Fatal(err)
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -536,7 +642,7 @@ func dsExplore(t *testing.T) dsOutcome {
 				if i >= len(dirs) {
 					return
 				}
-				ok, err := dsLayout(work, dirs[i])
+				ok, err := dsLayout(work.dir, dirs[i])
 				if err != nil {
 					stop(err)
 					return
@@ -614,6 +720,7 @@ func dsFilesystem(t *testing.T) string {
 // uses both.
 func TestDestinationsExplore(t *testing.T) {
 	began := time.Now()
+	t.Chdir(t.TempDir()) // where dsExplore puts its directories, so that they can be named relative
 	out := dsExplore(t)
 	t.Logf("%d batches over %d directories of 1 to 3 videos in %s; %d directories left out, as this filesystem does not hold their names as separate files",
 		out.runs, out.dirs, time.Since(began).Round(time.Millisecond), out.skipped)

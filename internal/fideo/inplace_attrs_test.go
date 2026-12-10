@@ -40,7 +40,7 @@ func TestFinishInPlaceKeepsAttrs(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := finishInPlace(tmp, dest, src); err != nil {
+			if _, err := finishInPlace(tmp, dest, src, false); err != nil {
 				t.Fatalf("finishInPlace: %v", err)
 			}
 			fi, err := os.Stat(dest)
@@ -74,7 +74,7 @@ func TestFinishInPlaceAttrsFailure(t *testing.T) {
 	tmp := tempOutputPath(dest, src)
 	writeSized(t, tmp, 100, 't')
 
-	if _, err := finishInPlace(tmp, dest, src); err == nil {
+	if _, err := finishInPlace(tmp, dest, src, false); err == nil {
 		t.Fatal("expected an error when the source can't be stat'ed")
 	}
 	if pathExists(tmp) {

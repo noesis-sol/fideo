@@ -1,6 +1,6 @@
 ---
 name: verify-batch-state-machine
-description: Exhaustively check fideo's batch state machine (internal/fideo/handlers.go) against every order of key presses and worker messages. Use before finishing any change to the batch handlers (fillSlots, startFile, batchSettled, the overwrite prompt, cancel, done/error/cancel handling), to the model's fields or message types (model.go), to the messages processFile sends or resolveOutputPath (encode.go), or to what Run does after the program ends (app.go). Also use for "check the batch for races", "can two encodes hit one file", or "can the UI get stuck".
+description: Exhaustively check fideo's batch state machine (internal/fideo/handlers.go) against every order of key presses and worker messages. Use before finishing any change to the batch handlers (fillSlots, startFile, batchSettled, the overwrite prompt, cancel, done/error/cancel handling), to the model's fields or message types (model.go), to the messages processFile sends or resolveOutputPath (encode.go), or to what Run does after the program ends (app.go). Also use for "check the batch for races", "can two encodes hit one file", "can an encode write its own source", or "can the UI get stuck".
 ---
 
 # Verify the batch state machine
@@ -29,7 +29,8 @@ Each state is checked against these properties (`exProperties` in the test file)
 | `OneWorkerPerFile` | A file never has two encodes running at once. | Two ffmpeg processes write one output. With `--overwrite` a half-written file can replace the source. |
 | `AtMostMaxConcurrent` | No more encodes run at once than `maxConcurrent`. | Jobs thrash the CPU. A hardware encoder runs out of sessions. |
 | `SlotsMatchWorkers` | `m.cancels` holds exactly the running encodes, each under the cancel func that stops it. | An encode that `c`, ctrl+c and quitting cannot stop, or a slot that never frees. |
-| `AskBeforeOverwrite` | An encode starts over an existing file other than its own source only on an Overwrite answer given after the prompt had shown that file's name for `promptSettle`. | A video the user was never asked about is destroyed. |
+| `AskBeforeOverwrite` | An encode starts over an existing file other than its own source only on an Overwrite answer given after the prompt had shown that file's name for `promptSettle`. It also fails when a launch is handed agreement to replace its destination (`overwriteAgreed`, set by `startFile`) without that answer. | A video the user was never asked about is destroyed. |
+| `NeverWritesItsSource` | Outside `--overwrite` an encode never starts whose destination is its own source (an `out_` name linked to it). | ffmpeg truncates the file it is reading: the source is destroyed and its row reads done. |
 | `DistinctOutputs` | Two running encodes never write the same destination. | One output clobbers the other. With `--overwrite` a source is lost. |
 | `IdleMeansNoWorker` | While `m.processing` is false, no encode is running. | `q` quits, or enter starts a second batch, on top of a live encode. |
 | `NeverStuck` | The UI is never left processing with nothing running and no prompt. | The app ignores `q`, `c` and ctrl+c. The user has to kill it. |
@@ -39,20 +40,20 @@ Each state is checked against these properties (`exProperties` in the test file)
 
 ## Does your change touch it?
 
-Sync commit: `c357152`, plus the uncommitted fix for `fideo-82x` (`clobbersOtherFile` now asks through `mayExist`). Once that fix is committed, put its commit here.
+Sync commit: `2c68369`, plus the uncommitted fixes for `fideo-09f`, `fideo-ado`, `fideo-1z2`, `fideo-8lb`, `fideo-6vz`, `fideo-qf9` and `fideo-tdc`. Once those fixes are committed, put their commit here.
 
 ```bash
-git diff c357152 -- internal/fideo/handlers.go internal/fideo/model.go internal/fideo/encode.go internal/fideo/app.go
+git diff 2c68369 -- internal/fideo/handlers.go internal/fideo/model.go internal/fideo/encode.go internal/fideo/app.go internal/fideo/discover.go
 ```
 
 Run the check when that diff touches any of these:
 
 | Code | What depends on it |
 | --- | --- |
-| `handlers.go`: `promptSettle`, `startFile`, `fillSlots`, `clobbersOtherFile`, `tryStartNextFile`, `batchSettled`, `markInPlaceCollisions`, `sameDestination`, `startProcessing`, `handleOverwriteConfirm`, `handleOverwriteSkip`, `handleProcessingStart`, `handleDone`, `handleError`, `handleCancel`, `handleKeyPress`, `toggleAllPending`, `handleOverwritePromptKey`, `cancelAll` | Run as they are. Every property. |
+| `handlers.go`: `promptSettle`, `startFile`, `fillSlots`, `refuseOutputIsSource`, `clobbersOtherFile`, `tryStartNextFile`, `batchSettled`, `markInPlaceCollisions`, `sameDestination`, `startProcessing`, `handleOverwriteConfirm`, `handleOverwriteSkip`, `handleProcessingStart`, `handleDone`, `handleError`, `handleCancel`, `handleKeyPress`, `toggleAllPending`, `handleOverwritePromptKey`, `cancelAll` | Run as they are. Every property. |
 | `model.go`: `Update`, `dispatch`, `now`, the `model` struct | Run as they are. A new field fails `TestBatchExploreFields` until it is sorted. |
 | `discover.go`: the `videoFile` struct, `fileStatus` | The same field check. |
-| `encode.go`: `resolveOutputPath`, `inPlaceDest`, `getOutputPath`, `pathExists`, `mayExist`, `sameFile` | Run as they are. `DistinctOutputs`, `AskBeforeOverwrite`. |
+| `encode.go`: `resolveOutputPath`, `inPlaceDest`, `getOutputPath`, `pathExists`, `mayExist`, `sameFile`, `sameEntry`, `distinctFiles` | Run as they are. `DistinctOutputs`, `AskBeforeOverwrite`, `NeverWritesItsSource`. |
 | `encode.go`: `processFile`, which messages it sends and when | Copied by hand into `exState.enabled` and `exState.step`. |
 | `app.go`: the loop in `Run` that cancels everything in `m.cancels` after the program ends | Copied by hand into `exState.verifySlots`. |
 
@@ -60,19 +61,21 @@ Two rows are copied by hand. A change there does not fail the check by itself. R
 
 ## Read the result
 
-A pass prints one line per scenario with its state count and bounds, then `ok`.
+A pass prints one line per scenario with its state count and bounds, then `ok`. At the sync state the five scenarios reach 81 to 2279 states each.
 
-A failure prints one block per broken property:
+A failure prints one block per broken property. This one is from the mutant "fillSlots never prompts":
 
 ```
 BROKEN AskBeforeOverwrite
   promise: ...
   harm:    ...
   found:   a.mp4 started over the existing out_a.mp4 without an Overwrite answer to a prompt the user had time to read
-  shortest way there (3 steps):
+  shortest way there (2 steps):
       start: idle | [ ] a.mp4 pending, [ ] b.mp4 pending
    1. the user presses a on the picker
-      now: ...
+      now: idle | [x] a.mp4 pending, [x] b.mp4 pending
+   2. the user presses enter on the picker
+      now: processing | running: a.mp4 -> out_a.mp4 (starting); b.mp4 -> out_b.mp4 (starting) | [x] a.mp4 pending, [x] b.mp4 pending
 ```
 
 Each numbered step is one real `Update` call, a key press or a worker's message, or it is `promptSettle` passing. The `now:` line is the model after it. The run of steps is a shortest one, so every step matters.
@@ -92,6 +95,8 @@ The check passes at the sync state. Its first run found `fideo-9ry`: two quick e
 
 The explorer first passed a fix that did only the first of these. It was taking an answer as consent whenever the prompt was up, and the real app still lost the file. `AskBeforeOverwrite` now asks whether the user had time to read the prompt. If you change what counts as consent, try the change in the real app as well (`tui_e2e_test.go` has the double enter).
 
+A review later found `fideo-ado`, which the explorer could not see because no scenario had a link on disk. `clobbersOtherFile` exempts a destination that is the source, which is right for `--overwrite` and wrong for `out_` naming: with `out_clip.mp4` linked to `clip.mp4`, the encode started with no prompt and ffmpeg truncated the file it was reading. Now `fillSlots` refuses that file with an error on its row (`refuseOutputIsSource`), and a batch whose every file is refused ends as done. Scenarios can now hold hard links, and the "out_ name linked to its source" scenario and `NeverWritesItsSource` were added for it.
+
 ## When your change is meant to alter the batch
 
 Bring the explorer in line with the code, in `internal/fideo/batch_explore_test.go`:
@@ -100,17 +105,18 @@ Bring the explorer in line with the code, in `internal/fideo/batch_explore_test.
 - **New message from the worker.** If the batch reacts to it, add it to `events`, `enabled` and `step`. If it only updates the screen, send it in `verifyDisplayOnly`.
 - **A handler answers by message again.** A handler that returns a command whose message comes back later adds a state the explorer must model: the message in transit. The run stops at `exState.run` until you add it as an event.
 - **New key.** Add it to `exKeys`.
+- **A new kind of file on disk.** Add a field to `exScenario` and lay it out in `prepare`, as `links` does for hard links.
 - **A handler returns a new kind of command.** The run stops with "teach exState.run". Add a case there.
 - **New promise.** Add it to `exProperties`, check it in `check` or `launch`, and add a mutant that breaks it to `exMutants` in `batch_explore_mutants_test.go`.
 - **A mutant no longer applies.** The mutant run says the code it changes is found 0 times. Rewrite the mutant's `old` and `new` so it breaks the same guard as it is now.
 
-Then run both commands. Move the sync commit in this file forward only after the check describes the code at the new commit: the field check passes, the two hand copies match `processFile` and `Run`, and every mutant is caught.
+Then run both commands. Move the sync commit in this file forward only after the check describes the code at the new commit: the field check passes, the two hand copies match `processFile` and `Run`, and every mutant is caught. Today that is 14 of 14.
 
 ## Bounds and assumptions
 
 The result holds for the scenarios in `exScenarios`, not for every batch:
 
-- 2 or 3 rows, 1 or 2 slots, with `out_` naming (with and without `--format`) and with `--overwrite --format mp4`.
+- The 5 scenarios in `exScenarios`: 2 or 3 rows, 1 or 2 slots, with `out_` naming (with and without `--format`), with an `out_` name that is a hard link to its source (`out_a.mp4` to `a.mp4`), and with `--overwrite --format mp4`.
 - Existing output files are fixed for the whole run. An encode that finishes does not add its output to the disk.
 - The user is taken to have read a prompt once it has been on screen for `promptSettle`. An enter pressed sooner is taken to be meant for what was on screen before. The explorer keeps this itself, by watching the prompt change (`exState.read`), and does not trust `m.promptRaisedAt`.
 - The worker stand-in may send anything `processFile` can: a failure at any point, a clean finish that beats a cancel, a start that is still in transit when `c` is pressed. It reports a cancel only once its context is cancelled.
@@ -128,6 +134,6 @@ It does not cover:
 
 ## What the explorer leaves out
 
-To keep the run short, states that differ only in display are treated as one. Left out are resize, spinner tick, progress and info messages, the cursor, the header counts, the `done` flag, each row's display text, and the prompt's fields once it is closed.
+To keep the run short, states that differ only in display are treated as one. Left out are resize, spinner tick, progress and info messages, the cursor, the header counts, the `done` flag, each row's display text and `overwriteAgreed` flag, and the prompt's fields once it is closed. `startFile` sets `overwriteAgreed` afresh for every launch, so no later decision reads an old value. `AskBeforeOverwrite` checks it at each launch instead.
 
 This is checked, not assumed. Every step is also taken from a twin state with all of those changed (`perturb`), and the left-out messages are sent to every state (`verifyDisplayOnly`). Both must leave the fingerprint the same. If a handler starts deciding on one of them, `DisplayOnly` breaks. Then move that field into `fingerprint`.

@@ -42,7 +42,7 @@ func TestFinishInPlace(t *testing.T) {
 			writeSized(t, src, tt.srcSize, 's')
 			writeSized(t, tmp, tt.tmpSize, 't')
 
-			note, err := finishInPlace(tmp, dest, src)
+			note, err := finishInPlace(tmp, dest, src, false)
 			if err != nil {
 				t.Fatalf("finishInPlace: %v", err)
 			}
@@ -90,7 +90,7 @@ func TestFinishInPlaceNoteSizes(t *testing.T) {
 	writeSized(t, src, 148<<10, 's')
 	writeSized(t, tmp, 264<<10, 't')
 
-	note, err := finishInPlace(tmp, src, src)
+	note, err := finishInPlace(tmp, src, src, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestFinishInPlaceRenameFailure(t *testing.T) {
 	writeSized(t, src, 200, 's')
 	writeSized(t, tmp, 100, 't')
 
-	if _, err := finishInPlace(tmp, dest, src); err == nil {
+	if _, err := finishInPlace(tmp, dest, src, false); err == nil {
 		t.Fatal("expected an error when the rename fails")
 	}
 	if pathExists(tmp) {

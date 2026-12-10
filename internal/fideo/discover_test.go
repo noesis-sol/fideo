@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -64,6 +65,101 @@ func TestFindVideosScanRules(t *testing.T) {
 				if f.selected || f.explicit || f.status != statusPending {
 					t.Errorf("%s: got %+v, want an unselected, pending, scanned file", f.name, f)
 				}
+			}
+		})
+	}
+}
+
+// TestFindVideosOutputInAnotherCase: encoding A.mov with --format mp4 into an
+// existing out_a.mp4 leaves that spelling. Where the filesystem takes a.mov
+// for A.mov, out_a.mp4 is A.mov's output and a scan skips it; where it keeps
+// the two apart (case-sensitive), out_a.mp4 has no source and is listed. The
+// answer comes from the host filesystem, so the test asks it which one it is.
+func TestFindVideosOutputInAnotherCase(t *testing.T) {
+	dir := t.TempDir()
+	makeScanTree(t, dir, "A.mov", "out_a.mp4")
+	want := []string{"A.mov", "out_a.mp4"}
+	if _, err := os.Lstat(filepath.Join(dir, "a.mov")); err == nil {
+		want = []string{"A.mov"}
+	}
+	if got := foundNames(findVideos(dir)); !reflect.DeepEqual(got, want) {
+		t.Errorf("findVideos found %q, want %q", got, want)
+	}
+}
+
+// standInDir is a directory listing with the filesystem's name rule injected:
+// same reports whether the filesystem reaches entry by name.
+type standInDir struct {
+	entries []string
+	same    func(name, entry string) bool
+}
+
+func (d standInDir) isEntry(name string) bool {
+	for _, e := range d.entries {
+		if d.same(name, e) {
+			return true
+		}
+	}
+	return false
+}
+
+func (d standInDir) exts() map[string]bool {
+	exts := make(map[string]bool)
+	for _, e := range d.entries {
+		if ext := filepath.Ext(e); videoExtensions[strings.ToLower(ext)] {
+			exts[ext] = true
+		}
+	}
+	return exts
+}
+
+// TestIsOwnOutputFollowsTheFilesystem: whether an out_ file belongs to a
+// source is the filesystem's call. One that takes two spellings for one name
+// (case, ß and SS, the composed and decomposed é) makes the out_ file the
+// source's output; one that keeps them apart leaves it a video of its own.
+func TestIsOwnOutputFollowsTheFilesystem(t *testing.T) {
+	exact := func(a, b string) bool { return a == b }
+	// Stand-ins for macOS's equivalences, written out per pair so that the
+	// test, not fideo, decides which spellings are one name.
+	oneOf := func(pairs ...[2]string) func(a, b string) bool {
+		return func(a, b string) bool {
+			if a == b {
+				return true
+			}
+			for _, p := range pairs {
+				if (a == p[0] && b == p[1]) || (a == p[1] && b == p[0]) {
+					return true
+				}
+			}
+			return false
+		}
+	}
+	tests := []struct {
+		name    string
+		entries []string
+		out     string
+		same    func(a, b string) bool
+		want    bool
+	}{
+		{"same spelling", []string{"a.mov"}, "out_a.mp4", exact, true},
+		{"case-insensitive", []string{"A.mov"}, "out_a.mp4", oneOf([2]string{"a.mov", "A.mov"}), true},
+		{"case-sensitive", []string{"A.mov"}, "out_a.mp4", exact, false},
+		{"extension case, insensitive", []string{"A.MOV"}, "out_a.mp4", oneOf([2]string{"a.MOV", "A.MOV"}), true},
+		{"disambiguated by source extension", []string{"A.MOV"}, "out_a_mov.mp4", oneOf([2]string{"a.MOV", "A.MOV"}), true},
+		{"source extension mismatch", []string{"A.mkv"}, "out_a_mov.mp4", oneOf([2]string{"a.mkv", "A.mkv"}), false},
+		{"counter, insensitive", []string{"A.mov"}, "out_a-1.mp4", oneOf([2]string{"a.mov", "A.mov"}), true},
+		{"counter, sensitive", []string{"A.mov"}, "out_a-1.mp4", exact, false},
+		{"sharp s one name", []string{"STRASSE.mov"}, "out_straße.mp4", oneOf([2]string{"straße.mov", "STRASSE.mov"}), true},
+		{"sharp s two names", []string{"STRASSE.mov"}, "out_straße.mp4", exact, false},
+		{"composed and decomposed e one name", []string{"café.mov"}, "out_café.mp4", oneOf([2]string{"café.mov", "café.mov"}), true},
+		{"composed and decomposed e two names", []string{"café.mov"}, "out_café.mp4", exact, false},
+		{"not an out_ name", []string{"A.mov"}, "a.mp4", oneOf([2]string{"a.mov", "A.mov"}), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := standInDir{entries: append(tt.entries, tt.out), same: tt.same}
+			if got := isOwnOutput(tt.out, d.exts(), d.isEntry); got != tt.want {
+				t.Errorf("isOwnOutput(%q) beside %q = %v, want %v", tt.out, tt.entries, got, tt.want)
 			}
 		})
 	}
