@@ -12,7 +12,7 @@ check)
 	exec go test -tags=formal -count=1 -v -run '^TestDestinationsExplore$' ./internal/fideo
 	;;
 mutants)
-	FIDEO_DEST_MUTANTS=1 exec go test -tags=formal -count=1 -v -run '^TestDestinationsMutants$' ./internal/fideo
+	FIDEO_DEST_MUTANTS=1 exec go test -tags=formal -count=1 -timeout 60m -v -run '^TestDestinationsMutants$' ./internal/fideo
 	;;
 *)
 	echo "usage: $0 [check|mutants]" >&2

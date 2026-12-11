@@ -11,9 +11,9 @@ import (
 
 // TestParseProbeOutput covers ffprobe parsing: the displayed fields come from
 // the first video stream that is not cover art, every real video, audio and
-// subtitle stream is listed for the encode to carry, and a source with no video
-// stream is refused with a clear error instead of being handed to ffmpeg to
-// fail on the scale filter.
+// subtitle stream and every attachment is listed for the encode to carry, and
+// a source with no video stream is refused with a clear error instead of being
+// handed to ffmpeg to fail on the scale filter.
 func TestParseProbeOutput(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -49,7 +49,7 @@ func TestParseProbeOutput(t *testing.T) {
 					{3, subtitleStream, "subrip"}, {4, videoStream, "h264"}}}, "",
 		},
 		{
-			"cover art, data tracks and attachments are not listed",
+			"cover art and data tracks are not listed, attachments are",
 			`{"streams": [
 			  {"index": 0, "codec_type": "video", "codec_name": "mjpeg", "width": 600, "height": 600, "disposition": {"attached_pic": 1}},
 			  {"index": 1, "codec_type": "video", "codec_name": "hevc", "width": 1920, "height": 1080},
@@ -58,7 +58,7 @@ func TestParseProbeOutput(t *testing.T) {
 			  {"index": 4, "codec_type": "attachment", "codec_name": "ttf"}],
 			  "format": {"bit_rate": "1000", "duration": "4.0"}}`,
 			videoMetadata{codec: "hevc", width: "1920", height: "1080", bitrate: "1000", duration: 4,
-				streams: []sourceStream{{1, videoStream, "hevc"}, {2, audioStream, "aac"}}}, "",
+				streams: []sourceStream{{1, videoStream, "hevc"}, {2, audioStream, "aac"}, {4, attachmentStream, "ttf"}}}, "",
 		},
 		{
 			"audio-only source has no video stream",

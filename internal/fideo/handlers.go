@@ -3,8 +3,8 @@ package fideo
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -23,9 +23,10 @@ const promptSettle = 400 * time.Millisecond
 // the UI can abort the encode, and returns the launch cmd. Registering here
 // keeps the invariant "an in-flight file is always in m.cancels" structural —
 // the cancellation paths (handleDone/Error/Cancel, cancelAll) all rely on it.
-// agreed says the user chose Overwrite at the prompt for this file's outPath;
-// it is recorded on the file for every launch, so none inherits an earlier one.
-func (m model) startFile(idx int, agreed bool) tea.Cmd {
+// agreed is the file at outPath the user chose Overwrite for at the prompt (nil
+// for none); it is recorded on the file for every launch, so none inherits an
+// earlier one.
+func (m model) startFile(idx int, agreed os.FileInfo) tea.Cmd {
 	m.files[idx].overwriteAgreed = agreed
 	jobs := m.batchJobs()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -88,9 +89,14 @@ func (m model) fillSlots(skipIdx int, cmds []tea.Cmd) (model, []tea.Cmd) {
 		// Resolve and store the output path once, disambiguating against outputs
 		// already claimed by other files in this batch, so two inputs that share
 		// a stem (e.g. a.mp4 and a.mov -> out_a.mp4) never write the same file
-		// concurrently or silently clobber each other.
+		// concurrently or silently clobber each other. The claim is looked up
+		// once, here, so naming each later file costs no lookup per claim. It is
+		// kept while its encode runs and after: the encode puts a new file at
+		// outPath, which the lookup made here does not describe.
 		if m.files[i].outPath == "" {
 			m.files[i].outPath = m.resolveOutputPath(i)
+			m.files[i].claim = m.look.dest(m.files[i].outPath, m.files[i].path)
+			m.files[i].claim.kept = true
 		}
 		// Outside --overwrite ffmpeg writes the destination itself, so an out_ name
 		// that reaches the source (a link either way) would truncate the file it
@@ -105,6 +111,7 @@ func (m model) fillSlots(skipIdx int, cmds []tea.Cmd) (model, []tea.Cmd) {
 				m.showOverwritePrompt = true
 				m.overwriteCursor = 0
 				m.pendingOutputFile = m.files[i].outPath
+				m.promptedFile, _ = os.Lstat(m.files[i].outPath)
 				m.currentIdx = i
 				m.promptRaisedAt = m.now()
 			}
@@ -114,7 +121,7 @@ func (m model) fillSlots(skipIdx int, cmds []tea.Cmd) (model, []tea.Cmd) {
 			// would run beneath a modal dialog.
 			break
 		}
-		cmds = append(cmds, m.startFile(i, false))
+		cmds = append(cmds, m.startFile(i, nil))
 	}
 	return m, cmds
 }
@@ -182,34 +189,35 @@ func (m model) batchSettled() bool {
 // distinct sources cannot both be replaced in place into one path without losing
 // data, and the in-place contract forbids out_-style disambiguation, so the only
 // safe action is to refuse the colliding files while letting the rest proceed.
-// Every pair is put to the filesystem (sameDestination), as no spelling of a
-// path tells which file it is: clip.MP4/clip.mp4 collide on a case-insensitive
-// filesystem but are two files on a case-sensitive one. A no-op outside in-place
-// mode.
+// Which destinations are one file is put to the filesystem (mayBeOne), as no
+// spelling of a path tells it: clip.MP4/clip.mp4 collide on a case-insensitive
+// filesystem but are two files on a case-sensitive one. Each destination is
+// looked up once and checked against all the others in a few more lookups, so
+// a large batch starts without a pause. A no-op outside in-place mode.
 func (m *model) markInPlaceCollisions() {
 	if !m.config.inPlace {
 		return
 	}
-	dests := make([]string, len(m.files))
 	var pending []int
+	var dests []*dest
 	for i := range m.files {
 		if !m.files[i].selected || m.files[i].status != statusPending {
 			continue
 		}
-		dests[i] = inPlaceDest(m.files[i].path, m.config.outputFormat)
 		pending = append(pending, i)
+		dests = append(dests, m.look.dest(inPlaceDest(m.files[i].path, m.config.outputFormat), m.files[i].path))
 	}
-	collided := make([]bool, len(m.files))
-	for a, i := range pending {
-		for _, j := range pending[a+1:] {
-			if sameDestination(dests[i], dests[j], m.files[i].path) {
-				collided[i], collided[j] = true, true
+	collided := make([]bool, len(dests))
+	for b := range dests {
+		m.look.mayBeOne(dests[b], dests, func(a int) {
+			if a != b {
+				collided[a], collided[b] = true, true
 			}
-		}
+		})
 	}
-	for i := range m.files {
-		if collided[i] {
-			m.markInPlaceCollision(i, dests[i])
+	for k, i := range pending {
+		if collided[k] {
+			m.markInPlaceCollision(i, dests[k].path)
 		}
 	}
 }
@@ -223,47 +231,6 @@ func (m *model) markInPlaceCollision(i int, dest string) {
 		filepath.Base(dest), m.config.outputFormat)
 	m.files[i].outPath = ""
 	m.err = m.files[i].err
-}
-
-// sameDestination reports whether destinations a and b may be one file; srcA is
-// the source a is named after (getOutputPath, inPlaceDest), in a's directory.
-// Which names are one file is the filesystem's to say: case, the two Unicode
-// forms of a letter, ß and SS, and a directory reached through a symlink or by
-// an absolute and a relative path all spell one file differently. Text decides
-// only that one spelling is one file. When both are on disk and can be looked
-// up, os.SameFile answers. Otherwise srcA is asked, as it is on disk: a's name is out_
-// (or nothing), srcA's stem and a tail fideo added. If b's name ends in that
-// tail too, a and b are one name exactly when the rest of b's name, given srcA's
-// extension in b's directory, names srcA's own directory entry. A tail that
-// differs only in ASCII case is taken to match, which at worst gives an out_
-// file a longer name than it needed.
-func sameDestination(a, b, srcA string) bool {
-	if a == b {
-		return true
-	}
-	// On disk and known: the filesystem has answered. A lookup that fails is not
-	// an answer, so that case goes on to ask srcA, like two names not on disk.
-	if sameFile(a, b) {
-		return true
-	}
-	if distinctFiles(a, b) {
-		return false
-	}
-	stem := strings.TrimSuffix(filepath.Base(srcA), filepath.Ext(srcA))
-	nameA, nameB := filepath.Base(a), filepath.Base(b)
-	prefix := ""
-	if strings.HasPrefix(nameA, outputPrefix+stem) {
-		prefix = outputPrefix
-	}
-	if !strings.HasPrefix(nameA, prefix+stem) || !strings.HasPrefix(nameB, prefix) {
-		return false
-	}
-	tail, rest := nameA[len(prefix+stem):], nameB[len(prefix):]
-	cut := len(rest) - len(tail)
-	if cut < 0 || !strings.EqualFold(rest[cut:], tail) {
-		return false
-	}
-	return sameEntry(srcA, filepath.Join(filepath.Dir(b), rest[:cut]+filepath.Ext(srcA)))
 }
 
 func (m *model) startProcessing() tea.Cmd {
@@ -306,17 +273,30 @@ func (m model) handleOverwriteConfirm() (model, tea.Cmd) {
 	m.showOverwritePrompt = false
 	m.processing = true
 
-	confirmed := m.currentIdx
+	confirmed, skip := m.currentIdx, m.currentIdx
 	var cmds []tea.Cmd
 	// Capacity is the in-flight count (m.cancels), and the confirmed file must not
 	// already be launched, mirroring fillSlots' guards.
 	_, alreadyInFlight := m.cancels[confirmed]
 	if len(m.cancels) < m.config.maxConcurrent && !alreadyInFlight &&
 		m.files[confirmed].selected && m.files[confirmed].status == statusPending {
-		cmds = append(cmds, m.startFile(confirmed, true))
+		// The answer covers the file the prompt was raised for, so look again.
+		now, err := os.Lstat(m.files[confirmed].outPath)
+		switch {
+		case m.promptedFile == nil:
+			// The name could not be looked up when the prompt went up: the
+			// answer identifies no file, and agrees to replace none.
+			cmds = append(cmds, m.startFile(confirmed, nil))
+		case err == nil && unchanged(now, m.promptedFile):
+			cmds = append(cmds, m.startFile(confirmed, m.promptedFile))
+		default:
+			// Another file has taken the name since (a link to the source among
+			// them), it was written over, or it has gone: fillSlots decides afresh.
+			skip = -1
+		}
 	}
 
-	m, cmds = m.fillSlots(confirmed, cmds)
+	m, cmds = m.fillSlots(skip, cmds)
 
 	if len(cmds) > 0 {
 		return m, tea.Batch(cmds...)
@@ -389,12 +369,15 @@ func (m model) handleOutputInfo(msg outputInfoMsg) (model, tea.Cmd) {
 }
 
 func (m model) handleDone(msg doneMsg) (model, tea.Cmd) {
+	// Only a file counted as running lowers the count, as in handleError: a
+	// start that arrives after c is dropped, and its worker can still finish.
+	wasProcessing := m.files[msg.idx].status == statusProcessing
 	m.files[msg.idx].status = statusDone
 	m.files[msg.idx].progress = 1.0
 	m.files[msg.idx].note = msg.note
 	m.completedCount++
 	delete(m.cancels, msg.idx)
-	if m.processingCount > 0 {
+	if wasProcessing && m.processingCount > 0 {
 		m.processingCount--
 	}
 

@@ -30,24 +30,53 @@ var dsMutants = []dsMutant{
 	{name: "resolveOutputPath ignores other files' claims", breaks: "OneWriterPerFile", file: "encode.go",
 		old: "if j != idx && m.files[j].outPath != \"\" {",
 		new: "if false && j != idx && m.files[j].outPath != \"\" {"},
-	{name: "fillSlots never prompts", breaks: "AskBeforeOverwrite", file: "handlers.go",
+	// Without a prompt the encode is launched with no agreement, so placeOutput
+	// (finishInPlace for --overwrite) refuses to replace the file and keeps it:
+	// what the user sees is an error for a file nobody else touched.
+	{name: "fillSlots never prompts", breaks: "ReportMatchesDisk", file: "handlers.go",
 		old: "if clobbersOtherFile(m.files[i]) {",
 		new: "if false && clobbersOtherFile(m.files[i]) {"},
-	{name: "only out_ files are asked about, never an --overwrite destination", breaks: "AskBeforeOverwrite", file: "handlers.go",
+	{name: "only out_ files are asked about, never an --overwrite destination", breaks: "ReportMatchesDisk", file: "handlers.go",
 		old: "return mayExist(f.outPath) && !sameFile(f.outPath, f.path)",
-		new: "return mayExist(f.outPath) && !sameFile(f.outPath, f.path) && strings.HasPrefix(filepath.Base(f.outPath), outputPrefix)"},
+		new: "return mayExist(f.outPath) && !sameFile(f.outPath, f.path) && len(filepath.Base(f.outPath)) >= len(outputPrefix) && filepath.Base(f.outPath)[:len(outputPrefix)] == outputPrefix"},
 	{name: "markInPlaceCollisions refuses nothing", breaks: "EveryVideoKept", file: "handlers.go",
-		old: "if sameDestination(dests[i], dests[j], m.files[i].path) {",
-		new: "if false && sameDestination(dests[i], dests[j], m.files[i].path) {"},
-	{name: "markInPlaceCollisions compares destinations as text", breaks: "EveryVideoKept", file: "handlers.go",
-		old: "if sameDestination(dests[i], dests[j], m.files[i].path) {",
-		new: "if strings.EqualFold(dests[i], dests[j]) {"},
+		old: "if a != b {",
+		new: "if false && a != b {"},
+	{name: "mayBeOne compares destinations as text", breaks: "EveryVideoKept", file: "dests.go",
+		old: "case d.path == b.path:",
+		new: "case strings.EqualFold(d.path, b.path):\n\t\tcase true:\n\t\t\tcontinue"},
 	{name: "resolveOutputPath compares outputs as text", breaks: "OneWriterPerFile", file: "encode.go",
-		old: "return slices.ContainsFunc(claimed, func(c string) bool { return sameDestination(p, c, m.files[idx].path) })",
-		new: "return slices.ContainsFunc(claimed, func(c string) bool { return strings.EqualFold(p, c) })"},
-	{name: "sameDestination never asks srcA, so names not on disk are one only when spelled alike", breaks: "EveryVideoKept", file: "handlers.go",
-		old: "return sameEntry(srcA, filepath.Join(filepath.Dir(b), rest[:cut]+filepath.Ext(srcA)))",
-		new: "return false"},
+		old: "m.look.mayBeOne(&dest{path: p, file: m.look.file(p)}, claimed, func(int) { found = true })",
+		new: "for _, c := range claimed { found = found || strings.EqualFold(p, c.path) }"},
+	{name: "mayBeOne never asks the source, so names not on disk are one only when spelled alike", breaks: "EveryVideoKept", file: "dests.go",
+		old: "case d.src == nil:",
+		new: "case true:"},
+	// The per-file lookups: each answers for many pairs, so one wrong answer
+	// must show.
+	{name: "shape.source looks the source up under the destination's extension", breaks: "EveryVideoKept", file: "dests.go",
+		old: "rest[:cut]+s.ext), true",
+		new: "rest[:cut]+filepath.Ext(name)), true"},
+	{name: "fillSlots records a claim without its source", breaks: "OneWriterPerFile", file: "handlers.go",
+		old: "m.files[i].claim = m.look.dest(m.files[i].outPath, m.files[i].path)",
+		new: "m.files[i].claim = m.look.dest(m.files[i].outPath, m.files[i].outPath)"},
+	// fideo-6mk: an agreed overwrite is a rename, so the file a claim was looked
+	// up as is gone from its name once the encode ends.
+	{name: "a claim's earlier lookup is taken to describe the file at its name now", breaks: "OneWriterPerFile", file: "handlers.go",
+		old: "m.files[i].claim.kept = true",
+		new: "m.files[i].claim.kept = false"},
+	// The placement: an Overwrite answer reaches placeOutput (through
+	// startFile and videoFile.overwriteAgreed), and placeOutput replaces only
+	// the file the user agreed to, as it was then. processFile's own lines are
+	// copied by hand into dsState.place, so a break there does not show here.
+	{name: "placeOutput writes over whatever is at the destination", breaks: "AskBeforeOverwrite", file: "encode.go",
+		old: "return renameNoReplace(tmp, dest)",
+		new: "return os.Rename(tmp, dest)"},
+	{name: "placeOutput takes the agreement without looking at the destination again", breaks: "AskBeforeOverwrite", file: "encode.go",
+		old: "if fi, err := os.Lstat(dest); err == nil && unchanged(fi, agreed) {",
+		new: "if true {"},
+	{name: "an Overwrite answer launches the encode without the agreement", breaks: "ReportMatchesDisk", file: "handlers.go",
+		old: "cmds = append(cmds, m.startFile(confirmed, m.promptedFile))",
+		new: "cmds = append(cmds, m.startFile(confirmed, nil))"},
 	{name: "createModelFromPaths keeps a row for every path", breaks: "RowPerNamedFile", file: "app.go",
 		old: "return info != nil && seen != nil && os.SameFile(seen, info)",
 		new: "return false"},
@@ -56,7 +85,7 @@ var dsMutants = []dsMutant{
 		new: "dir, err := arg[:len(arg)-len(name)], error(nil)"},
 }
 
-var dsNewLine = regexp.MustCompile(`BROKEN-NEW (\w+)`)
+var dsNewLine = regexp.MustCompile(`BROKEN-NEW (\w+)(.*)`)
 
 // dsChild runs TestDestinationsExplore in a child `go test`, with overlay (a
 // -overlay file, or "" for the code as it is) and the extra environment, and
@@ -128,12 +157,13 @@ func TestDestinationsMutants(t *testing.T) {
 				t.Fatal(err)
 			}
 			out := dsChild(t, overlayFile, "FIDEO_DEST_BASELINE="+baseline)
-			fresh := map[string]bool{}
+			fresh := map[string]string{}
 			for _, m := range dsNewLine.FindAllStringSubmatch(out, -1) {
-				fresh[m[1]] = true
+				fresh[m[1]] = m[1] + m[2]
+				t.Logf("newly broken: %s%s", m[1], m[2])
 			}
 			switch {
-			case fresh[mu.breaks]:
+			case fresh[mu.breaks] != "":
 				t.Logf("caught: %s", mu.breaks)
 			case strings.Contains(out, "BROKEN "+mu.breaks):
 				t.Logf("NOT SHOWN: %s breaks only in batches where the code as it stands already breaks it (an open finding), so this mutant proves nothing yet", mu.breaks)

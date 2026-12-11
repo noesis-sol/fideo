@@ -48,8 +48,8 @@ func TestProcessFileProbeFailureIntegration(t *testing.T) {
 // TestProcessFileFFmpegFailureIntegration runs the worker with an x264 preset
 // ffmpeg rejects. ffmpeg exits non-zero after creating an empty output file; the
 // worker reports "ffmpeg failed: …" with the cause from stderr and removes that
-// file (the out_ copy, or under --overwrite the scratch temp), leaving the
-// source untouched.
+// file (the scratch file, with or without --overwrite), leaving the source
+// untouched.
 func TestProcessFileFFmpegFailureIntegration(t *testing.T) {
 	requireBinaries(t, "ffmpeg", "ffprobe")
 	for _, inPlace := range []bool{false, true} {
@@ -84,8 +84,8 @@ func TestProcessFileFFmpegFailureIntegration(t *testing.T) {
 
 // TestProcessFileCancelIntegration cancels the worker's context once ffmpeg has
 // reported progress, i.e. mid-encode with a partial output on disk. The worker
-// ends with a cancelMsg and no errorMsg, and removes the partial file: the out_
-// copy, or under --overwrite the scratch temp, leaving the source intact.
+// ends with a cancelMsg and no errorMsg, and removes the partial file, the
+// scratch file next to the out_ copy or the source, leaving the source intact.
 func TestProcessFileCancelIntegration(t *testing.T) {
 	requireBinaries(t, "ffmpeg", "ffprobe")
 	for _, inPlace := range []bool{false, true} {
@@ -101,7 +101,7 @@ func TestProcessFileCancelIntegration(t *testing.T) {
 			cfg.preset = "veryslow"
 			cfg.resolution = "720"
 			cfg.inPlace = inPlace
-			partial := filepath.Join(dir, "out_clip.mp4")
+			partial := tempOutputPath(filepath.Join(dir, "out_clip.mp4"), src)
 			if inPlace {
 				partial = tempOutputPath(src, src)
 			}

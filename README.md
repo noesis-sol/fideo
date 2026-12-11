@@ -7,7 +7,7 @@
 
 **A beautiful terminal interface for compressing video files with ffmpeg**
 
-[![Go Version](https://img.shields.io/badge/Go-1.24.0-00ADD8?style=for-the-badge&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.27.0-00ADD8?style=for-the-badge&logo=go)](https://go.dev/)
 [![Built with Charm](https://img.shields.io/badge/Built%20with-Charm-FF69B4?style=for-the-badge)](https://charm.sh/)
 
 </div>
@@ -173,6 +173,7 @@ By default, output is MP4 (H.264 video, AAC audio) whatever the source container
 | `mp4`  | MPEG-4 Part 14 — most universal, great for sharing and web |
 | `mov`  | QuickTime — ideal for Apple ecosystem and editing workflows |
 | `mkv`  | Matroska — flexible container, supports virtually any codec |
+| `webm` | WebM — VP9 video and Opus audio, for the web (not with `--hw`) |
 
 ```bash
 fideo --format mp4 video.mov
@@ -189,19 +190,26 @@ form its container takes:
 
 | Output container | Subtitles |
 |--------|-----------|
-| `mp4`, `mov`, `m4v` | Text subtitles, as `mov_text` |
-| `webm` | Text subtitles, as WebVTT |
-| `mkv` | SRT, ASS/SSA and WebVTT as they are, and bitmap subtitles (Blu-ray PGS, DVD, DVB); `mov_text` becomes SRT |
-| `avi` | None |
+| `mp4`, `m4v` | Text subtitles and closed captions (EIA-608), as `mov_text` |
+| `mov` | Text subtitles, as `mov_text`; closed captions stay closed captions |
+| `webm` | Text subtitles and closed captions, as WebVTT |
+| `mkv` | SRT, ASS/SSA and WebVTT as they are, and bitmap subtitles (Blu-ray PGS, DVD, DVB); other text subtitles and closed captions become SRT, and a DivX XSUB bitmap becomes a DVD subtitle |
+| `avi` | DivX XSUB bitmaps only, as they are |
 
-A bitmap subtitle cannot be turned into text, so an `mp4` or `webm` output
-cannot hold one. In that case:
+A bitmap subtitle cannot be turned into text, so an `mp4`, `mov` or `webm`
+output cannot hold one. ffmpeg cannot read TTML, DVB teletext, HDMV text, ARIB
+captions or IVTV VBI subtitles, so no output holds those. When the output
+cannot hold a track:
 
 - The `out_` copy is made without that track, and its row says `left out: …`.
 - With `--overwrite`, the original is kept untouched and not encoded, and its
   row says `kept original: mp4 cannot hold subtitle track 1 (hdmv_pgs_subtitle)`.
   Keep the file's own container (a bare `--overwrite`) or use `--format mkv` to
   compress it.
+
+Fonts attached to a Matroska file for its ASS subtitles are kept in an `mkv`
+output. Other containers cannot hold them, so they are left out there without a
+note: the subtitles lose their ASS styling in those containers anyway.
 
 Cover art and data tracks (such as the ones an iPhone adds to a `.mov`) are
 not carried.
@@ -287,7 +295,7 @@ are a small, fixed resource, and piling on only adds overhead.
 
 ## 📋 Requirements
 
-- **Go** 1.24.0 or higher
+- **Go** 1.27.0 or higher (to build from source)
 - **ffmpeg** installed and available in PATH
 - **ffprobe** (usually comes with ffmpeg)
 
@@ -312,29 +320,32 @@ choco install ffmpeg
 ### Project Structure
 
 ```
-compress-tui/
-├── main.go          # Main application code
-├── go.mod           # Go module dependencies
-├── go.sum           # Dependency checksums
-├── README.md        # This file
-└── CLAUDE.md        # Development instructions
+fideo/
+├── cmd/fideo/main.go    # Entry point: calls fideo.Run()
+├── internal/fideo/      # All application code and its tests
+├── scripts/             # check-fast.sh, check-full.sh and the exhaustive checks
+├── go.mod               # Go module dependencies
+├── go.sum               # Dependency checksums
+├── README.md            # This file
+├── FEATURES.md          # Each feature and the tests that cover it
+└── CLAUDE.md            # Development instructions
 ```
 
 ### Building from Source
 
 ```bash
 # Build the binary (dependencies are automatically downloaded)
-go build -o fideo main.go
+go build -o fideo ./cmd/fideo
 
 # Or manually download dependencies first (optional)
 go mod download
-go build -o fideo main.go
+go build -o fideo ./cmd/fideo
 
 # Run directly without installing
-go run main.go
+go run ./cmd/fideo
 
 # Build and install in one command
-go build -o fideo main.go && mv fideo ~/.local/bin/fideo
+go build -o fideo ./cmd/fideo && mv fideo ~/.local/bin/fideo
 ```
 
 > **Note:** Go automatically downloads and caches dependencies during the build process. You don't need to run `go mod download` explicitly unless you want to pre-fetch dependencies.
@@ -351,9 +362,11 @@ go build -o fideo main.go && mv fideo ~/.local/bin/fideo
 
 - Output files are automatically prefixed with `out_` to avoid overwriting originals
 - A directory scan skips hidden files (such as the `._` sidecars macOS leaves on camera cards and network shares) and fideo's own `out_` outputs whose source sits beside them, so running `fideo` again doesn't re-compress them
-- If an output file already exists, you'll be prompted with options to overwrite, skip, or cancel
+- If an output file already exists, you'll be prompted with options to overwrite, skip, or cancel. Overwrite covers the file the prompt showed: if another file takes its place, or it is written over, before the encode starts, fideo asks again; if that happens during the encode, the new file is left alone and the row says so
+- Each encode is written to a hidden `.…fideo-tmp` file beside its output and moved to the output's name only when ffmpeg finishes cleanly, so a failed or cancelled encode leaves no partial file under that name
 - A file whose `out_` name is linked to the file itself (a hard link or a symlink) is skipped with an error on its row: ffmpeg cannot write the file it is reading
-- With `--overwrite --format`, a file that another program creates at the new name while fideo encodes is left alone: the original is kept and the row says why
+- A file that another program creates at the output name while fideo encodes is left alone, and the row says why. With `--overwrite --format`, the original is kept too
+- With `--overwrite`, a source that another program changes or replaces while fideo encodes it (a sync client, an editor saving) is left as that program left it, and the row says `kept clip.mp4: it changed during the encode, and was left alone`
 - With `--overwrite`, a file whose re-encode comes out no smaller than the original is left untouched, and its row says so
 - With `--overwrite`, a replaced file keeps the original's permissions and modification time
 - The progress bar uses a color gradient that transitions from cyan (start) to yellow (complete)
@@ -371,20 +384,21 @@ This project is built with the amazing [Charm](https://charm.sh/) ecosystem:
 ### Core Libraries
 
 - **[Bubble Tea](https://github.com/charmbracelet/bubbletea)** `v1.3.10` - The Elm-inspired TUI framework that powers the entire application architecture
-- **[Bubbles](https://github.com/charmbracelet/bubbles)** `v0.21.0` - Reusable TUI components (progress bars, spinners, etc.)
+- **[Bubbles](https://github.com/charmbracelet/bubbles)** `v1.0.0` - Reusable TUI components (progress bars, spinners, etc.)
 - **[Lip Gloss](https://github.com/charmbracelet/lipgloss)** `v1.1.0` - Style definitions and terminal styling for beautiful text rendering
 
 ### Supporting Libraries
 
 - **[Harmonica](https://github.com/charmbracelet/harmonica)** `v0.2.0` - Spring-based animations for smooth transitions
-- **[Color Profile](https://github.com/charmbracelet/colorprofile)** `v0.2.3` - Automatic terminal color profile detection
-- **[Charm X - ANSI](https://github.com/charmbracelet/x/tree/main/ansi)** `v0.10.1` - ANSI escape code utilities
-- **[Charm X - Cell Buffer](https://github.com/charmbracelet/x/tree/main/cellbuf)** `v0.0.13` - Terminal cell buffer management
-- **[Charm X - Term](https://github.com/charmbracelet/x/tree/main/term)** `v0.2.1` - Terminal utilities and helpers
+- **[Color Profile](https://github.com/charmbracelet/colorprofile)** `v0.4.3` - Automatic terminal color profile detection
+- **[Charm X - ANSI](https://github.com/charmbracelet/x/tree/main/ansi)** `v0.11.8` - ANSI escape code utilities
+- **[Charm X - Cell Buffer](https://github.com/charmbracelet/x/tree/main/cellbuf)** `v0.0.15` - Terminal cell buffer management
+- **[Charm X - Term](https://github.com/charmbracelet/x/tree/main/term)** `v0.2.2` - Terminal utilities and helpers
 
 ### Other Dependencies
 
-- **[go-colorful](https://github.com/lucasb-eyer/go-colorful)** `v1.2.0` - Color manipulation and smooth gradient interpolation for the progress indicator
+- **[go-colorful](https://github.com/lucasb-eyer/go-colorful)** `v1.4.1` - Color manipulation and smooth gradient interpolation for the progress indicator
+- **[x/sys](https://pkg.go.dev/golang.org/x/sys)** `v0.47.0` - The system calls behind a rename that never replaces a file that appeared at the output name (macOS, Linux, Windows)
 
 ## 🙏 Acknowledgments
 

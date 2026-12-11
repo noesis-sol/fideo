@@ -22,7 +22,7 @@ func TestFinishInPlaceKeepsReencodeWhenUnsure(t *testing.T) {
 	tmp := tempOutputPath(src, src)
 	writeSized(t, tmp, 100, 't')
 
-	if _, err := finishInPlace(tmp, src, src, false); err != nil {
+	if _, err := finishInPlace(tmp, src, src, lookedUp(t, src), nil); err != nil {
 		t.Fatalf("finishInPlace: %v", err)
 	}
 	got, err := os.ReadFile(src)
@@ -81,5 +81,32 @@ func TestSameDestinationWhenOneCannotBeLookedUp(t *testing.T) {
 	writeSized(t, b, 300, 'n')
 	if !sameDestination(a, b, src) {
 		t.Error("a destination that cannot be looked up made Clip.mp4 and clip.mp4 two destinations")
+	}
+}
+
+// TestInPlaceCollisionKelvinSignInExtension pins fideo-8q1: under --overwrite
+// --format mkv, clip.mov is converted to clip.mkv, which a filesystem that folds
+// case and Unicode forms holds as one name with clip.mKv spelled with the Kelvin
+// sign (U+212A), a second video. When that video cannot be looked up, only the
+// names can say so: the tail .mkv must match .mKv, three bytes longer, so both
+// sources are refused rather than one encoded over the other.
+func TestInPlaceCollisionKelvinSignInExtension(t *testing.T) {
+	dir := t.TempDir()
+	kelvin := "clip.mKv"
+	if !oneName(t, dir, kelvin, "clip.mkv") {
+		t.Skip("this filesystem keeps the Kelvin sign and k apart")
+	}
+	src := filepath.Join(dir, "clip.mov")
+	writeSized(t, src, 200, 's')
+	denyStatOfNewFiles(t, dir)
+	other := filepath.Join(dir, kelvin)
+	writeSized(t, other, 300, 'k')
+
+	m := collisionModel("mkv", src, other)
+	m.markInPlaceCollisions()
+	for i, f := range m.files {
+		if f.status != statusError {
+			t.Errorf("file %d (%s) was not refused, though clip.mov's destination is the other video", i, f.name)
+		}
 	}
 }

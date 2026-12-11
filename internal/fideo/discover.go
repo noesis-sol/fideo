@@ -42,9 +42,15 @@ type videoFile struct {
 	note     string // why a done file has no fresh output (e.g. original kept)
 	err      error  // Error for this specific file
 
-	// overwriteAgreed says the running encode was started by an Overwrite answer
-	// for the file at outPath, so it may replace that file (set by startFile).
-	overwriteAgreed bool
+	// overwriteAgreed is the file at outPath that the Overwrite answer which
+	// started the running encode was about, so the encode may replace that file
+	// and no other; nil when no such answer started it (set by startFile).
+	overwriteAgreed os.FileInfo
+
+	// claim is outPath and the source as fillSlots looked them up when it
+	// assigned outPath, so later files are named without looking every claim up
+	// again. It describes outPath only while claim.path equals outPath.
+	claim *dest
 }
 
 // safeArgPath guards a relative path against being misread by ffmpeg/ffprobe.

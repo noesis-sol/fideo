@@ -56,8 +56,11 @@ var ipProperties = []ipProperty{
 		"What the worker reports is what is on disk: done means the destination holds the complete re-encode (with a note, the untouched source), and an error or a cancel means the source is untouched.",
 		"fideo says done over a missing file, or reports a failure after it has already replaced the source."},
 	{"NewcomerSurvives",
-		"A file that another program puts at an --overwrite --format destination during the encode is still there, unchanged, when the worker ends, unless the user chose Overwrite for that destination.",
+		"A file that another program puts at an --overwrite --format destination during the encode, at a free name or in place of the file the user chose Overwrite for, or writes over that file, is still there, unchanged, when the worker ends: an Overwrite answer covers the file the prompt showed, as it was then.",
 		"A video the user was never asked about is replaced, and the source is deleted as well."},
+	{"ChangedSourceSurvives",
+		"A source that another program writes over, or puts a new file in place of, during an --overwrite encode is left as that program left it: the encode replaces or removes the source only while it is still the file the encode read.",
+		"A newer version of the video, saved by a sync client or an editor during the encode, is overwritten with a re-encode of the old one, or deleted."},
 }
 
 // ipScenario is one --overwrite encode of one file.
@@ -73,7 +76,27 @@ type ipScenario struct {
 	linked  bool        // the source is a symlink to a video in another directory
 	agreed  bool        // the user chose Overwrite at the prompt for the file at the destination
 	arrives bool        // another program writes a file at the destination once ffmpeg has started
+	swaps   bool        // ...as a new file renamed over the destination, rather than written to it
+	fs      string      // the filesystem refuses: "fat" hard links, "exfat" hard links and renameExclusive; "" neither
+	// srcChanges is what another program does to the source (through a symlink,
+	// to the file it points to) once ffmpeg has started: "rewritten" writes over
+	// it, "swapped" renames a new file over it, "" leaves it alone.
+	srcChanges string
 }
+
+// reaches lists what the untouched run of sc must get to for its runs to test
+// what sc is about: past the probe to the scratch file and ffmpeg's start, and,
+// unless ffmpeg is told to fail or is cancelled, on to finishInPlace. A run that
+// stops short, as when a stand-in no longer fits the worker, would otherwise
+// pass with nothing tested.
+func (sc ipScenario) reaches() []string {
+	if sc.encode == "ok" {
+		return []string{"createScratch", ipFFmpegStarted, "finishInPlace"}
+	}
+	return []string{"createScratch", ipFFmpegStarted}
+}
+
+const ipFFmpegStarted = "ffmpeg's start"
 
 var ipScenarios = []ipScenario{
 	{name: "recompress a private clip", src: "clip.mp4", srcMode: 0o600, encode: "ok"},
@@ -88,11 +111,20 @@ var ipScenarios = []ipScenario{
 	{name: "--format mp4, a clip.mp4 arrives mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", arrives: true},
 	{name: "--format mp4, a clip.mp4 arrives mid-encode, ffmpeg fails", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "fail", arrives: true},
 	{name: "--format mp4 onto an agreed clip.mp4, rewritten mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", destOld: true, agreed: true, arrives: true},
+	{name: "--format mp4 onto an agreed clip.mp4, swapped mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", destOld: true, agreed: true, arrives: true, swaps: true},
+	{name: "--format mp4 with no hard links (FAT)", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", fs: "fat"},
+	{name: "--format mp4 with no hard links (FAT), a clip.mp4 arrives", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", arrives: true, fs: "fat"},
+	{name: "--format mp4 with no hard links nor exclusive rename (exFAT), a clip.mp4 arrives", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", arrives: true, fs: "exfat"},
 	{name: "--format mp4, cancelled mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "hang"},
 	{name: "--format mp4 on CLIP.MP4", src: "CLIP.MP4", format: "mp4", srcMode: 0o600, encode: "ok"},
 	{name: "a crashed run's scratch file is in the way", src: "clip.mp4", srcMode: 0o600, encode: "ok", planted: "file"},
 	{name: "a symlink to another video sits at the scratch path", src: "clip.mp4", srcMode: 0o600, encode: "ok", planted: "symlink"},
 	{name: "the source is a symlink", src: "clip.mp4", srcMode: 0o600, encode: "ok", linked: true},
+	{name: "the source is written over mid-encode", src: "clip.mp4", srcMode: 0o600, encode: "ok", srcChanges: "rewritten"},
+	{name: "a new clip.mp4 replaces the source mid-encode", src: "clip.mp4", srcMode: 0o600, encode: "ok", srcChanges: "swapped"},
+	{name: "--format mp4, clip.mov is written over mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", srcChanges: "rewritten"},
+	{name: "--format mp4, a new clip.mov replaces the source mid-encode", src: "clip.mov", format: "mp4", srcMode: 0o600, encode: "ok", srcChanges: "swapped"},
+	{name: "the source is a symlink, and the file it points to is written over mid-encode", src: "clip.mp4", srcMode: 0o600, encode: "ok", linked: true, srcChanges: "rewritten"},
 }
 
 // ---- the file operations of encode.go, as the runs see them ----
@@ -104,14 +136,26 @@ type ipRun struct {
 	n       int // file operations so far
 	crashAt int // fideo is killed before operation number crashAt; -1 for never
 	failAt  int // operation number failAt fails; -1 for none
-	crashed bool
-	steps   []string // the run in the code's words
+	fs      string
+	// arrive, when set, is another program creating a file at the free
+	// destination just before operation number arriveBefore.
+	arriveBefore int
+	arrive       func() (string, bool)
+	crashed      bool
+	steps        []string        // the run in the code's words
+	reached      map[string]bool // each function a file operation was made from or through, and ipFFmpegStarted
 }
 
 func (r *ipRun) note(format string, args ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.steps = append(r.steps, fmt.Sprintf(format, args...))
+}
+
+func (r *ipRun) reach(milestone string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reached[milestone] = true
 }
 
 // ipRuns maps a run's directory to its ipRun.
@@ -134,7 +178,16 @@ func ipBefore(path, call string) error {
 		r.mu.Unlock()
 		return errIPKilled
 	}
+	if r.arrive != nil && r.n == r.arriveBefore {
+		if what, ok := r.arrive(); ok {
+			r.steps = append(r.steps, what)
+		}
+		r.arrive = nil
+	}
 	where := ipCaller()
+	for _, fn := range ipCallers() {
+		r.reached[fn] = true
+	}
 	switch r.n {
 	case r.crashAt:
 		r.crashed = true
@@ -162,10 +215,28 @@ func ipCaller() string {
 		return "?"
 	}
 	f, _ := runtime.CallersFrames(pcs).Next()
-	name := f.Function[strings.LastIndex(f.Function, "/")+1:]
+	return fmt.Sprintf("%s (%s:%d)", ipFuncName(f.Function), filepath.Base(f.File), f.Line)
+}
+
+// ipCallers names every function on the stack of the file operation being made.
+func ipCallers() []string {
+	pcs := make([]uintptr, 32)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(4, pcs)])
+	var names []string
+	for {
+		f, more := frames.Next()
+		names = append(names, ipFuncName(f.Function))
+		if !more {
+			return names
+		}
+	}
+}
+
+// ipFuncName shortens "fideo/internal/fideo.model.processFile.func1" to "processFile".
+func ipFuncName(full string) string {
+	name := full[strings.LastIndex(full, "/")+1:]
 	name = ipClosure.ReplaceAllString(name[strings.Index(name, ".")+1:], "")
-	name = name[strings.LastIndex(name, ".")+1:]
-	return fmt.Sprintf("%s (%s:%d)", name, filepath.Base(f.File), f.Line)
+	return name[strings.LastIndex(name, ".")+1:]
 }
 
 // ipShim stands where encode.go has the os package. ipInstrument swaps
@@ -206,7 +277,32 @@ func (ipShim) Link(oldname, newname string) error {
 	if err := ipBefore(newname, fmt.Sprintf("os.Link(%s, %s)", filepath.Base(oldname), filepath.Base(newname))); err != nil {
 		return err
 	}
+	if ipFS(newname) != "" {
+		return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: syscall.ENOTSUP}
+	}
 	return os.Link(oldname, newname)
+}
+
+// RenameExclusive stands for renameExclusive, the platform's no-replace rename,
+// which encode.go calls from renameNoReplace (see ipHelpers).
+func (ipShim) RenameExclusive(oldpath, newpath string) error {
+	if err := ipBefore(newpath, fmt.Sprintf("renameExclusive(%s, %s)", filepath.Base(oldpath), filepath.Base(newpath))); err != nil {
+		return err
+	}
+	if ipFS(newpath) == "exfat" {
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.ENOTSUP}
+	}
+	return renameExclusive(oldpath, newpath)
+}
+
+// ipFS is the filesystem the run working in path's directory stands in for:
+// one that refuses what ipScenario.fs says, as FAT and exFAT do on macOS.
+func ipFS(path string) string {
+	v, ok := ipRuns.Load(filepath.Dir(path))
+	if !ok {
+		return ""
+	}
+	return v.(*ipRun).fs
 }
 
 func (ipShim) Chmod(name string, mode os.FileMode) error {
@@ -246,6 +342,12 @@ var ipIntercepted = map[string]bool{"Remove": true, "Rename": true, "Link": true
 // compares two results of Stat, and ReadFile reads /sys for --hw.
 var ipReadOnly = map[string]bool{"SameFile": true, "ReadFile": true}
 
+// ipHelpers are the functions defined outside encode.go, one per platform,
+// that change files for it, with the ipShim method each call is routed to.
+var ipHelpers = map[string]string{"renameExclusive": "RenameExclusive"}
+
+var ipHelperCall = regexp.MustCompile(`\b(renameExclusive)\(`)
+
 // ipInstrument returns encode.go's source with each file operation routed
 // through ipfs. Lines keep their numbers. An os call it does not know stops
 // the check: someone has to decide whether the runs must see it.
@@ -265,10 +367,12 @@ func ipInstrument(src string) (string, error) {
 		return "", fmt.Errorf("encode.go calls %s, which the in-place check does not intercept: give ipShim a method for it, or add it to ipReadOnly if it changes no file",
 			strings.Join(unknown, ", "))
 	}
-	return out, nil
+	return ipHelperCall.ReplaceAllStringFunc(out, func(call string) string {
+		return "ipfs." + ipHelpers[call[:len(call)-1]] + "("
+	}), nil
 }
 
-var ipChangesFiles = regexp.MustCompile(`\bos\.(Remove|RemoveAll|Rename|WriteFile|Create|CreateTemp|OpenFile|Truncate|Chmod|Chown|Lchown|Chtimes|Link|Symlink|Mkdir|MkdirAll|MkdirTemp)\(`)
+var ipChangesFiles = regexp.MustCompile(`\bos\.(Remove|RemoveAll|Rename|WriteFile|Create|CreateTemp|OpenFile|Truncate|Chmod|Chown|Lchown|Chtimes|Link|Symlink|Mkdir|MkdirAll|MkdirTemp)\(|\brenameExclusive\(`)
 
 // ipOtherFilesChangeNothing fails when a source file other than encode.go has
 // begun to change files: the runs intercept encode.go only.
@@ -279,7 +383,9 @@ func ipOtherFilesChangeNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, name := range names {
-		if name == "encode.go" || strings.HasSuffix(name, "_test.go") {
+		// rename_*.go define renameExclusive, per platform; encode.go's calls of
+		// it are routed through ipfs (ipHelpers).
+		if name == "encode.go" || strings.HasPrefix(name, "rename_") || strings.HasSuffix(name, "_test.go") {
 			continue
 		}
 		src, err := os.ReadFile(name)
@@ -306,24 +412,90 @@ type ipWorld struct {
 	enc      []byte            // the complete re-encode, as the stand-in ffmpeg writes it
 	others   map[string]ipFile // every other file, by path
 	arrived  bool              // the newcomer was written at dest during the encode
+	// srcNew is what another program puts in the source with sc.srcChanges: the
+	// same size and first line as srcBytes, so the stand-in ffmpeg does the same
+	// whichever it reads. srcChanged says it was put there.
+	srcNew     []byte
+	srcChanged bool
+}
+
+// srcNow is what the source holds unless fideo changed it: the original, or
+// what another program put there during the encode.
+func (w *ipWorld) srcNow() []byte {
+	if w.srcChanged {
+		return w.srcNew
+	}
+	return w.srcBytes
+}
+
+// changeSource stands in for another program changing the source while ffmpeg
+// runs, as sc.srcChanges says. A linked source is changed where its symlink
+// points. It is not a file operation of fideo's, so the run does not count it.
+func (w *ipWorld) changeSource(t *testing.T) string {
+	name := filepath.Base(w.orig)
+	if w.sc.srcChanges == "swapped" {
+		incoming := filepath.Join(filepath.Dir(w.orig), "incoming")
+		ipWrite(t, incoming, w.srcNew, w.sc.srcMode)
+		if err := os.Rename(incoming, w.orig); err != nil {
+			t.Errorf("swapping in a new source: %v", err)
+		}
+		w.srcChanged = true
+		return "another program puts a new " + name + " in place of the source"
+	}
+	// Written in place without truncating it first: the first line never changes,
+	// so the stand-in ffmpeg cannot read a half-written one.
+	f, err := os.OpenFile(w.orig, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt(w.srcNew, 0); err != nil {
+		t.Errorf("writing over the source: %v", err)
+	}
+	f.Close()
+	w.srcChanged = true
+	return "another program writes over " + name
 }
 
 // ipNewcomer is what another program writes at the destination mid-encode.
 var ipNewcomer = ipFile{[]byte("a video another program put at the destination during the encode"), 0o644}
 
 // arrive stands in for another program writing a file at the destination while
-// ffmpeg runs. It is not a file operation of fideo's, so the run does not count it.
-func (w *ipWorld) arrive(t *testing.T) {
-	if err := os.WriteFile(w.dest, ipNewcomer.bytes, ipNewcomer.mode); err != nil {
-		t.Errorf("writing the newcomer: %v", err)
-		return
+// ffmpeg runs: over what is there, or with sc.swaps as a new file renamed over
+// it. It is not a file operation of fideo's, so the run does not count it.
+func (w *ipWorld) arrive(t *testing.T) string {
+	at, what := w.dest, "another program writes "+filepath.Base(w.dest)
+	if w.sc.swaps {
+		at, what = filepath.Join(w.dir, "incoming"), "another program puts a new "+filepath.Base(w.dest)+" in place of the one there"
 	}
-	if err := os.Chmod(w.dest, ipNewcomer.mode); err != nil {
-		t.Errorf("writing the newcomer: %v", err)
-		return
+	ipWrite(t, at, ipNewcomer.bytes, ipNewcomer.mode)
+	if at != w.dest {
+		if err := os.Rename(at, w.dest); err != nil {
+			t.Errorf("swapping in the newcomer: %v", err)
+		}
 	}
 	w.others[w.dest] = ipNewcomer
 	w.arrived = true
+	return what
+}
+
+// arriveIfFree stands in for another program creating a file at the
+// destination only if nothing is there. It writes nothing, and reports false,
+// when the destination is taken.
+func (w *ipWorld) arriveIfFree(t *testing.T) (string, bool) {
+	f, err := os.OpenFile(w.dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, ipNewcomer.mode)
+	if err != nil {
+		return "", false
+	}
+	if _, err := f.Write(ipNewcomer.bytes); err != nil {
+		t.Errorf("writing the newcomer: %v", err)
+	}
+	f.Close()
+	if err := os.Chmod(w.dest, ipNewcomer.mode); err != nil {
+		t.Errorf("writing the newcomer: %v", err)
+	}
+	w.others[w.dest] = ipNewcomer
+	w.arrived = true
+	return "another program creates " + filepath.Base(w.dest) + ", free at this moment", true
 }
 
 type ipFile struct {
@@ -384,6 +556,7 @@ func ipBuild(t *testing.T, sc ipScenario, dir string) (*ipWorld, model) {
 		sc: sc, dir: dir,
 		src:      filepath.Join(dir, sc.src),
 		srcBytes: []byte(head + strings.Repeat("S", ipSourceSize-len(head))),
+		srcNew:   []byte(head + strings.Repeat("N", ipSourceSize-len(head))),
 		enc:      bytes.Repeat([]byte("E"), n),
 		others:   map[string]ipFile{},
 	}
@@ -395,6 +568,14 @@ func ipBuild(t *testing.T, sc ipScenario, dir string) (*ipWorld, model) {
 		}
 	}
 	ipWrite(t, w.orig, w.srcBytes, sc.srcMode)
+	if sc.srcChanges != "" {
+		// Written well before the encode, as a video usually is, so that writing
+		// over it moves its modification time whatever the clock's grain.
+		long := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(w.orig, long, long); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if sc.linked {
 		if err := os.Symlink(w.orig, w.src); err != nil {
 			t.Fatal(err)
@@ -411,7 +592,6 @@ func ipBuild(t *testing.T, sc ipScenario, dir string) (*ipWorld, model) {
 	m.config = cfg
 	m.videoService = newVideoService(cfg)
 	m.files[0].outPath = m.resolveOutputPath(0) // as fillSlots does
-	m.files[0].overwriteAgreed = sc.agreed      // as startFile does
 	w.dest = m.files[0].outPath
 
 	if sc.destOld {
@@ -419,6 +599,15 @@ func ipBuild(t *testing.T, sc ipScenario, dir string) (*ipWorld, model) {
 	}
 	for path, f := range w.others {
 		ipWrite(t, path, f.bytes, f.mode)
+	}
+	if sc.agreed {
+		// The file at the destination, as fillSlots looks it up when it raises the
+		// prompt and startFile hands it to the worker on Overwrite.
+		fi, err := os.Lstat(w.dest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.files[0].overwriteAgreed = fi
 	}
 	scratch := tempOutputPath(w.dest, w.src)
 	switch sc.planted {
@@ -440,10 +629,14 @@ type ipResult struct {
 	broken  map[string]string // property -> what was found
 	crashAt int
 	failAt  int
+	reached map[string]bool
+	report  string // what the worker reported, in words
 }
 
-// ipExecute runs sc once in a fresh directory under base.
-func ipExecute(t *testing.T, sc ipScenario, base string, crashAt, failAt int) ipResult {
+// ipExecute runs sc once in a fresh directory under base. With arriveBefore
+// at 0 or more, the newcomer of an arrives scenario is created just before that
+// file operation, if the destination is free then, instead of at ffmpeg's start.
+func ipExecute(t *testing.T, sc ipScenario, base string, crashAt, failAt, arriveBefore int) ipResult {
 	t.Helper()
 	dir, err := os.MkdirTemp(base, "run")
 	if err != nil {
@@ -452,7 +645,11 @@ func ipExecute(t *testing.T, sc ipScenario, base string, crashAt, failAt int) ip
 	defer os.RemoveAll(dir)
 	w, m := ipBuild(t, sc, dir)
 
-	r := &ipRun{crashAt: crashAt, failAt: failAt}
+	r := &ipRun{crashAt: crashAt, failAt: failAt, fs: sc.fs, arriveBefore: -1, reached: map[string]bool{}}
+	if sc.arrives && arriveBefore >= 0 {
+		r.arriveBefore = arriveBefore
+		r.arrive = func() (string, bool) { return w.arriveIfFree(t) }
+	}
 	ipRuns.Store(dir, r)
 	defer ipRuns.Delete(dir)
 
@@ -463,10 +660,13 @@ func ipExecute(t *testing.T, sc ipScenario, base string, crashAt, failAt int) ip
 	m.videoService.send = func(msg tea.Msg) {
 		switch msg := msg.(type) {
 		case processingStartMsg:
+			r.reach(ipFFmpegStarted)
 			r.note("ffmpeg (a stand-in) has started, writing the scratch file")
-			if sc.arrives {
-				w.arrive(t)
-				r.note("another program writes %s", filepath.Base(w.dest))
+			if sc.arrives && arriveBefore < 0 {
+				r.note("%s", w.arrive(t))
+			}
+			if sc.srcChanges != "" {
+				r.note("%s", w.changeSource(t))
 			}
 			if sc.encode == "hang" {
 				r.note("the user cancels")
@@ -487,9 +687,12 @@ func ipExecute(t *testing.T, sc ipScenario, base string, crashAt, failAt int) ip
 	}
 
 	r.mu.Lock()
-	res := ipResult{sc: sc, steps: slices.Clone(r.steps), ops: r.n, crashAt: crashAt, failAt: failAt}
+	res := ipResult{sc: sc, steps: slices.Clone(r.steps), ops: r.n, crashAt: crashAt, failAt: failAt, reached: r.reached}
 	crashed := r.crashed
 	r.mu.Unlock()
+	mu.Lock()
+	res.report = ipReportText(report)
+	mu.Unlock()
 	if !crashed && (crashAt >= 0 && crashAt < res.ops) {
 		t.Fatalf("%s: operation %d was to be the kill point and was not", sc.name, crashAt)
 	}
@@ -543,6 +746,8 @@ func (w *ipWorld) what(path string) string {
 	switch other, known := w.others[path]; {
 	case bytes.Equal(b, w.srcBytes):
 		content = "the original"
+	case bytes.Equal(b, w.srcNew):
+		content = "the source as another program left it"
 	case bytes.Equal(b, w.enc):
 		content = "the complete re-encode"
 	case ipAllE(b):
@@ -599,7 +804,9 @@ func (w *ipWorld) check(t *testing.T, report tea.Msg, crashed, faulted bool) map
 		}
 	}
 	srcName, destName := filepath.Base(w.src), filepath.Base(w.dest)
-	original := bytes.Equal(ipRead(w.orig), w.srcBytes)
+	// The original is what the source holds unless fideo changed it: a version
+	// another program put there during the encode stands in for the one it replaced.
+	original := bytes.Equal(ipRead(w.orig), w.srcNow())
 	replaced := bytes.Equal(ipRead(w.dest), w.enc)
 
 	if !original && !replaced {
@@ -607,8 +814,14 @@ func (w *ipWorld) check(t *testing.T, report tea.Msg, crashed, faulted bool) map
 			srcName, w.what(w.src), destName, w.what(w.dest))
 	}
 
-	if w.arrived && !w.sc.agreed && !bytes.Equal(ipRead(w.dest), ipNewcomer.bytes) {
+	if w.arrived && !bytes.Equal(ipRead(w.dest), ipNewcomer.bytes) {
 		fail("NewcomerSurvives", "%s arrived during the encode and is now %s", destName, w.what(w.dest))
+	}
+
+	// Read through the source's name, so a linked source must still lead to
+	// the file that was changed.
+	if w.srcChanged && !bytes.Equal(ipRead(w.src), w.srcNew) {
+		fail("ChangedSourceSurvives", "%s was changed by another program during the encode, and is now %s", srcName, w.what(w.src))
 	}
 
 	for path, f := range w.others {
@@ -624,7 +837,7 @@ func (w *ipWorld) check(t *testing.T, report tea.Msg, crashed, faulted bool) map
 	for _, v := range findVideos(w.dir) {
 		path := filepath.Join(w.dir, v.name)
 		b := ipRead(path)
-		if bytes.Equal(b, w.srcBytes) || bytes.Equal(b, w.enc) || bytes.Equal(b, w.others[path].bytes) && w.others[path].bytes != nil {
+		if bytes.Equal(b, w.srcNow()) || bytes.Equal(b, w.enc) || bytes.Equal(b, w.others[path].bytes) && w.others[path].bytes != nil {
 			continue
 		}
 		fail("NoStrayOutput", "a directory scan lists %s, which is %s", v.name, w.what(path))
@@ -678,19 +891,40 @@ func (w *ipWorld) check(t *testing.T, report tea.Msg, crashed, faulted bool) map
 func ipExplore(t *testing.T, sc ipScenario) []ipResult {
 	t.Helper()
 	base := t.TempDir()
-	clean := ipExecute(t, sc, base, -1, -1)
+	clean := ipExecute(t, sc, base, -1, -1, -1)
 	if clean.ops == 0 {
 		t.Fatal("the worker made no file operation the run could see: encode.go was compiled without ipInstrument. Run scripts/verify-inplace.sh")
 	}
+	for _, milestone := range sc.reaches() {
+		if !clean.reached[milestone] {
+			t.Fatalf("NOT REACHED: the untouched run of %q never got to %s, so its runs test nothing past where it stopped. It made %d file operations and reported %s. If it stopped at the probe, bring the stand-in ffprobe in ipStubs in line with probeMetadata; if at ffmpeg, the stand-in ffmpeg in line with ffmpegArgs. The run:\n%s",
+				sc.name, milestone, clean.ops, clean.report, ipNumbered(clean.steps))
+		}
+	}
 	results := []ipResult{clean}
 	for k := 0; k < clean.ops; k++ {
-		results = append(results, ipExecute(t, sc, base, k, -1))
+		results = append(results, ipExecute(t, sc, base, k, -1, -1))
 	}
 	for j := 0; j < clean.ops; j++ {
-		failed := ipExecute(t, sc, base, -1, j)
+		failed := ipExecute(t, sc, base, -1, j, -1)
 		results = append(results, failed)
 		for k := j + 1; k < failed.ops; k++ {
-			results = append(results, ipExecute(t, sc, base, k, j))
+			results = append(results, ipExecute(t, sc, base, k, j, -1))
+		}
+	}
+	// A file can arrive at a free destination at any moment, so it is also made
+	// to arrive just before each file operation in turn, until a run ends before
+	// it. Not at an agreed destination: a file swapped in between placeOutput's
+	// lookup and its rename is replaced. Nor on exFAT: a file arriving between
+	// renameNoReplace's look and its rename is replaced. Those two windows are
+	// open, so these runs would only show them again.
+	if sc.arrives && !sc.agreed && sc.fs != "exfat" {
+		for k := 0; ; k++ {
+			res := ipExecute(t, sc, base, -1, -1, k)
+			results = append(results, res)
+			if k >= res.ops {
+				break
+			}
 		}
 	}
 	return results
@@ -734,7 +968,7 @@ func TestInPlaceRuns(t *testing.T) {
 		runs += len(results)
 		t.Logf("%-52s %2d file operations, %3d runs", ipScenarios[i].name+":", results[0].ops, len(results))
 	}
-	t.Logf("%d runs in %s: each scenario untouched, killed before each file operation, with each operation failing, and both", runs, time.Since(began).Round(time.Millisecond))
+	t.Logf("%d runs in %s: each scenario untouched, killed before each file operation, with each operation failing, and both, and a file arriving at a free destination before each operation", runs, time.Since(began).Round(time.Millisecond))
 
 	for _, p := range ipProperties {
 		var worst *ipResult

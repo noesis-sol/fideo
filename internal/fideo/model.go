@@ -2,6 +2,7 @@ package fideo
 
 import (
 	"context"
+	"os"
 	"time"
 
 	"github.com/charmbracelet/bubbles/progress"
@@ -36,6 +37,9 @@ type model struct {
 	pendingOutputFile   string
 	currentIdx          int       // file awaiting the overwrite decision
 	promptRaisedAt      time.Time // when the prompt for currentIdx went up (see promptSettle)
+	// promptedFile is the entry at pendingOutputFile when the prompt went up
+	// (nil if it could not be looked up): the file an Overwrite answer covers.
+	promptedFile os.FileInfo
 
 	// Shared components and configuration.
 	progressBar  progress.Model
@@ -50,7 +54,10 @@ type model struct {
 	// clock tells the time for promptSettle. nil means time.Now; a test sets one
 	// it moves by hand.
 	clock func() time.Time
-	err   error
+	// look asks the filesystem which output and --overwrite destinations are one
+	// file. Its zero value asks the os package; a test counts the lookups.
+	look lookup
+	err  error
 }
 
 func (m model) now() time.Time {

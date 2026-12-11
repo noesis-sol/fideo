@@ -41,7 +41,7 @@ func TestCreateScratch(t *testing.T) {
 			tmp := tempOutputPath(src, src)
 			tt.stale(t, tmp, dir)
 
-			if err := createScratch(tmp); err != nil {
+			if err := createScratch(tmp, 0o600); err != nil {
 				t.Fatalf("createScratch: %v", err)
 			}
 			fi, err := os.Lstat(tmp)

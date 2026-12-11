@@ -4,7 +4,7 @@ package fideo
 
 // Which file an encode writes is decided from file names: createModelFromPaths,
 // resolveOutputPath, inPlaceDest, tempOutputPath, markInPlaceCollisions,
-// sameDestination and the overwrite prompt's clobbersOtherFile. This check lays
+// mayBeOne (dests.go) and the overwrite prompt's clobbersOtherFile. This check lays
 // out every small directory drawn from dsNames (shared stems, case variants,
 // names that look like fideo's own outputs, one name in two Unicode forms, ß and
 // SS) on the real filesystem, names its videos on a command line in one spelling
@@ -13,15 +13,20 @@ package fideo
 // handlers, and tests where the encodes wrote against the properties in
 // dsProperties.
 //
-// The worker is a stand-in plugged in through model.launch: once the handler
-// that launched it has returned, it writes a marked file where ffmpeg would,
-// and for --overwrite it calls the real createScratch and finishInPlace. Run it through the verify-output-destinations skill
-// (scripts/verify-destinations.sh).
+// The worker is a stand-in plugged in through model.launch. As processFile
+// does, once the handler that launched it has returned it makes the scratch
+// file with the real createScratch and writes a marked file there where ffmpeg
+// would, and when the encode ends it puts that file at the destination with the
+// real placeOutput, or for --overwrite the real finishInPlace. In some batches
+// another program writes a file at each destination while its encode runs. Run
+// it through the verify-output-destinations skill (scripts/verify-destinations.sh).
 
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -43,8 +48,11 @@ var dsProperties = []dsProperty{
 		"No two encodes of a batch write the same file: not an output, not a scratch file, not an --overwrite destination.",
 		"One encode's video overwrites another's. With --overwrite a source is replaced by a different video."},
 	{"AskBeforeOverwrite",
-		"A file that was there before the batch, other than an encode's own source, is written over only after the prompt named it and the user chose Overwrite.",
+		"A file that was there before the batch, other than an encode's own source, is written over only after the prompt named it and the user chose Overwrite. A file another program writes at a destination while its encode runs is never written over.",
 		"A video nobody was asked about is destroyed."},
+	{"ReportMatchesDisk",
+		"An encode ends in an error only when another program wrote at its destination while it ran, and it reports done only when its destination holds its output (with --overwrite and a note, when its source was kept).",
+		"fideo drops the user's Overwrite answer, or refuses a file nobody else touched, and reports a failure; or it reports done for an output that is not there."},
 	{"EveryVideoKept",
 		"With --overwrite, every selected video is still on disk complete when the batch ends: its original, or its own re-encode. Two sources that share a destination are both refused.",
 		"A video is replaced by another video's re-encode and is gone."},
@@ -88,10 +96,11 @@ type dsBatch struct {
 	inPlace   bool   // --overwrite
 	slots     int    // maxConcurrent
 	overwrite bool   // the user answers Overwrite to every prompt; otherwise Skip
+	arrive    bool   // another program writes a file at each destination, other than a source, while its encode runs
 }
 
 func (b dsBatch) key() string {
-	return fmt.Sprintf("%q mixed=%v %v format=%q inPlace=%v slots=%d overwrite=%v", b.names, b.mixed, b.selected, b.format, b.inPlace, b.slots, b.overwrite)
+	return fmt.Sprintf("%q mixed=%v %v format=%q inPlace=%v slots=%d overwrite=%v arrive=%v", b.names, b.mixed, b.selected, b.format, b.inPlace, b.slots, b.overwrite, b.arrive)
 }
 
 // dsWork is a directory of videos and the other ways a command line can reach
@@ -169,16 +178,21 @@ func (b dsBatch) describe() string {
 	if b.mixed {
 		spelling = "named relative, through a symlink to the directory, after a symlink and .., in turn, and the first again by its absolute path"
 	}
-	return fmt.Sprintf("%s | %s | %s | %d at a time | the user answers %s to every prompt", strings.Join(rows, ", "), spelling, flags, b.slots, answer)
+	others := ""
+	if b.arrive {
+		others = " | another program writes at each destination while its encode runs"
+	}
+	return fmt.Sprintf("%s | %s | %s | %d at a time | the user answers %s to every prompt%s", strings.Join(rows, ", "), spelling, flags, b.slots, answer, others)
 }
 
 // dsEncode is one encode the stand-in worker has started.
 type dsEncode struct {
 	idx     int
 	src     string
-	dest    string // the output file, or the --overwrite destination
-	scratch string // --overwrite only
-	agreed  bool   // launched by an Overwrite answer (videoFile.overwriteAgreed)
+	dest    string      // the output file, or the --overwrite destination
+	scratch string      // where ffmpeg writes (tempOutputPath)
+	agreed  os.FileInfo // the file an Overwrite answer launched it to replace (videoFile.overwriteAgreed)
+	read    sourceLook  // --overwrite: the source as the worker looked it up when it started (lookSource)
 }
 
 // dsState is a batch in progress.
@@ -191,6 +205,7 @@ type dsState struct {
 	inflight []dsEncode // writing
 	started  map[int]dsEncode
 	asked    map[int]bool // directory file k was named by a prompt that got Overwrite
+	arrived  map[int]bool // another program wrote at encode k's destination while it ran
 	prompts  int
 	steps    []string
 	broken   map[string]string
@@ -219,12 +234,20 @@ func dsOriginal(name string) []byte {
 
 func dsEncodeOf(name string) []byte { return []byte("encode of " + name) }
 
+// dsNewcomerOf is what another program writes at the destination of the encode
+// of name. Its size is not an original's, so a file written over in place is
+// not unchanged.
+func dsNewcomerOf(name string) []byte {
+	return []byte("written by another program at the destination of " + name)
+}
+
 func (st *dsState) show(path string) string { return dsShow(filepath.Base(path)) }
 
 // dsHeld is what a file holds: nothing (it is missing), the original of
-// directory file k, the encode of directory file k, or something else.
+// directory file k, the encode of directory file k, what another program wrote
+// at the destination of directory file k's encode, or something else.
 type dsHeld struct {
-	kind string // "missing", "original", "encode" or "other"
+	kind string // "missing", "original", "encode", "newcomer" or "other"
 	k    int
 }
 
@@ -241,6 +264,8 @@ func (st *dsState) held(path string) dsHeld {
 			return dsHeld{"original", k}
 		case bytes.Equal(b, dsEncodeOf(st.b.names[k])):
 			return dsHeld{"encode", k}
+		case bytes.Equal(b, dsNewcomerOf(st.b.names[k])):
+			return dsHeld{"newcomer", k}
 		}
 	}
 	return dsHeld{kind: "other"}
@@ -252,6 +277,8 @@ func (st *dsState) say(h dsHeld) string {
 		return "the original of " + dsShow(st.b.names[h.k])
 	case "encode":
 		return "the encode of " + dsShow(st.b.names[h.k])
+	case "newcomer":
+		return "what another program wrote at the destination of " + dsShow(st.b.names[h.k])
 	case "missing":
 		return "missing"
 	}
@@ -271,46 +298,63 @@ func (st *dsState) launch(m model, idx int, _ context.Context, _ context.CancelF
 	if e.dest == "" {
 		e.dest = m.resolveOutputPath(idx) // processFile's fallback
 	}
+	e.scratch = tempOutputPath(e.dest, e.src)
 	if st.b.inPlace {
-		e.scratch = tempOutputPath(e.dest, e.src)
 		st.note("fideo starts %s, to replace %s through the scratch file %s", st.show(e.src), st.show(e.dest), st.show(e.scratch))
 	} else {
-		st.note("fideo starts %s, writing %s", st.show(e.src), st.show(e.dest))
+		st.note("fideo starts %s, to write %s through the scratch file %s", st.show(e.src), st.show(e.dest), st.show(e.scratch))
 	}
 	st.launched = append(st.launched, e)
 	st.started[idx] = e
 	return nil
 }
 
-// write stands in for the worker up to the point ffmpeg is writing: the
-// scratch file is made (createScratch) or the output file is opened.
+// write stands in for processFile up to the point ffmpeg is writing: the
+// scratch file is made (createScratch, owner-only with --overwrite) and the
+// encode goes there. Nothing is written at the destination until the encode
+// ends (finish). In a batch where others write, another program then writes
+// at the destination.
 func (st *dsState) write(e dsEncode) {
-	at := st.held(e.dest)
-	if at.kind == "original" && at.k != e.idx && !st.asked[at.k] {
-		st.fail("AskBeforeOverwrite", "%s's encode starts over %s, which was there before the batch, and no prompt got Overwrite for it",
-			st.show(e.src), st.show(e.dest))
-	}
-	written := e.dest
-	if st.b.inPlace {
-		written = e.scratch
-		at = st.held(e.scratch)
-		if at.kind == "original" {
-			st.fail("AskBeforeOverwrite", "%s's scratch file is %s, which createScratch removes", st.show(e.src), dsShow(st.b.names[at.k]))
-		}
-	}
-	if at.kind == "encode" && at.k != e.idx {
+	switch at := st.held(e.scratch); {
+	case at.kind == "original":
+		st.fail("AskBeforeOverwrite", "%s's scratch file is %s, which createScratch removes", st.show(e.src), dsShow(st.b.names[at.k]))
+	case at.kind == "encode" && at.k != e.idx:
 		st.fail("OneWriterPerFile", "%s's encode writes %s, which the encode of %s is writing or has written",
-			st.show(e.src), st.show(written), dsShow(st.b.names[at.k]))
+			st.show(e.src), st.show(e.scratch), dsShow(st.b.names[at.k]))
 	}
+	var perm os.FileMode = 0o666
 	if st.b.inPlace {
-		if err := createScratch(e.scratch); err != nil {
-			panic(fmt.Sprintf("createScratch(%s): %v", e.scratch, err))
-		}
+		perm = 0o600
+		// processFile's first step in place. A failed look leaves it empty, and
+		// finishInPlace then keeps the source and reports an error.
+		e.read, _ = lookSource(e.src)
 	}
-	if err := os.WriteFile(written, dsEncodeOf(st.b.names[e.idx]), 0o644); err != nil {
-		panic(fmt.Sprintf("writing %s: %v", written, err))
+	if err := createScratch(e.scratch, perm); err != nil {
+		panic(fmt.Sprintf("createScratch(%s): %v", e.scratch, err))
+	}
+	if err := os.WriteFile(e.scratch, dsEncodeOf(st.b.names[e.idx]), 0o644); err != nil {
+		panic(fmt.Sprintf("writing %s: %v", e.scratch, err))
 	}
 	st.inflight = append(st.inflight, e)
+	if st.b.arrive {
+		st.arrive(e)
+	}
+}
+
+// arrive stands in for another program writing at e's destination while e
+// encodes: it creates the file where the name is free and writes over the file
+// there otherwise, which is then no longer the file a prompt showed. Never at
+// e's own source: a source that changes during its encode is the in-place
+// check's question (verify-in-place-replace).
+func (st *dsState) arrive(e dsEncode) {
+	if at := st.held(e.dest); at.kind == "original" && at.k == e.idx {
+		return
+	}
+	if err := os.WriteFile(e.dest, dsNewcomerOf(st.b.names[e.idx]), 0o644); err != nil {
+		panic(fmt.Sprintf("writing %s: %v", e.dest, err))
+	}
+	st.arrived[e.idx] = true
+	st.note("another program writes %s while %s encodes", st.show(e.dest), st.show(e.src))
 }
 
 // update hands msg to the real Update, then lets the encodes it launched
@@ -324,25 +368,70 @@ func (st *dsState) update(m model, msg tea.Msg) model {
 	return next.(model)
 }
 
-// finish stands in for the rest of processFile and returns what it reports.
+// finish stands in for the rest of processFile, from the end of the encode, and
+// returns what it reports. It tests what putting the scratch file at the
+// destination did there, and the report against it.
 func (st *dsState) finish(e dsEncode) tea.Msg {
-	written := e.dest
-	if st.b.inPlace {
-		written = e.scratch
-	}
-	if at := st.held(written); at.kind != "encode" || at.k != e.idx {
+	if at := st.held(e.scratch); at.kind != "encode" || at.k != e.idx {
 		st.fail("OneWriterPerFile", "%s's encode finishes and the file it wrote, %s, now holds %s",
-			st.show(e.src), st.show(written), st.say(at))
+			st.show(e.src), st.show(e.scratch), st.say(at))
 	}
+	before := st.held(e.dest)
+	if before.kind == "encode" && before.k != e.idx {
+		st.fail("OneWriterPerFile", "%s's encode is to be put at %s, which the encode of %s has already been put at",
+			st.show(e.src), st.show(e.dest), dsShow(st.b.names[before.k]))
+	}
+	report := st.place(e)
+	st.judge(e, before, report)
+	return report
+}
+
+// judge tests what placing e did to its destination, which held before, and
+// what e reported.
+func (st *dsState) judge(e dsEncode, before dsHeld, report tea.Msg) {
+	after := st.held(e.dest)
+	if after != before {
+		switch {
+		case before.kind == "original" && before.k != e.idx && !st.asked[before.k]:
+			st.fail("AskBeforeOverwrite", "%s's encode is put over %s, which was there before the batch, and no prompt got Overwrite for it",
+				st.show(e.src), st.show(e.dest))
+		case before.kind == "newcomer":
+			st.fail("AskBeforeOverwrite", "%s's encode is put over %s, which another program wrote while it encoded",
+				st.show(e.src), st.show(e.dest))
+		}
+	}
+	switch r := report.(type) {
+	case errorMsg:
+		if !st.arrived[e.idx] {
+			st.fail("ReportMatchesDisk", "%s's encode ends in the error %q, and nothing but fideo wrote at %s",
+				st.show(e.src), r.err, st.show(e.dest))
+		}
+	case doneMsg:
+		if r.note == "" && (after.kind != "encode" || after.k != e.idx) {
+			st.fail("ReportMatchesDisk", "%s's encode is reported done, and %s is %s",
+				st.show(e.src), st.show(e.dest), st.say(after))
+		}
+	}
+}
+
+// place stands in for processFile from the end of the encode: the scratch
+// file goes to the destination, and what processFile reports comes back.
+func (st *dsState) place(e dsEncode) tea.Msg {
 	if !st.b.inPlace {
-		st.note("the encode of %s finishes", st.show(e.src))
+		if err := placeOutput(e.scratch, e.dest, e.agreed); err != nil {
+			_ = os.Remove(e.scratch)
+			if errors.Is(err, fs.ErrExist) {
+				err = fmt.Errorf("%s appeared during the encode, and was left alone", filepath.Base(e.dest))
+			} else {
+				err = fmt.Errorf("failed to write %s: %w", filepath.Base(e.dest), err)
+			}
+			st.note("the encode of %s finishes; placeOutput refuses: %v", st.show(e.src), err)
+			return errorMsg{idx: e.idx, err: err}
+		}
+		st.note("the encode of %s finishes; placeOutput puts it at %s", st.show(e.src), st.show(e.dest))
 		return doneMsg{idx: e.idx}
 	}
-	if at := st.held(e.dest); at.kind == "encode" && at.k != e.idx {
-		st.fail("OneWriterPerFile", "%s's encode replaces %s, which the encode of %s has already replaced",
-			st.show(e.src), st.show(e.dest), dsShow(st.b.names[at.k]))
-	}
-	note, err := finishInPlace(e.scratch, e.dest, e.src, e.agreed)
+	note, err := finishInPlace(e.scratch, e.dest, e.src, e.read, e.agreed)
 	if err != nil {
 		st.note("the encode of %s finishes; finishInPlace refuses: %v", st.show(e.src), err)
 		return errorMsg{idx: e.idx, err: err}
@@ -419,7 +508,7 @@ func dsRun(b dsBatch, w dsWork) (res dsResult, err error) {
 	if separate, err := dsLayout(dir, b.names); err != nil || !separate {
 		return res, fmt.Errorf("%s: laying out the directory: separate=%v, %v", b.describe(), separate, err)
 	}
-	st := &dsState{b: b, dir: dir, now: time.Unix(0, 0), started: map[int]dsEncode{}, asked: map[int]bool{}, broken: map[string]string{}}
+	st := &dsState{b: b, dir: dir, now: time.Unix(0, 0), started: map[int]dsEncode{}, asked: map[int]bool{}, arrived: map[int]bool{}, broken: map[string]string{}}
 	for _, name := range b.names {
 		st.paths = append(st.paths, filepath.Join(dir, name))
 	}
@@ -520,8 +609,8 @@ func (st *dsState) rows(args []string) (model, bool) {
 func (st *dsState) check() {
 	for k, name := range st.b.names {
 		at := st.held(st.paths[k])
-		if at.kind == "original" && at.k == k {
-			continue
+		if at.kind == "original" && at.k == k || at.kind == "newcomer" {
+			continue // another program wrote a newcomer, and judge tested what fideo did to it
 		}
 		e, started := st.started[k]
 		switch {
@@ -568,7 +657,11 @@ func dsDirectories() [][]string {
 // a time and all at once.
 // A directory of three has at least two selected: one selected file writes one
 // destination, so a second bystander adds nothing a directory of two lacks.
-// The answer to prompts is left to dsExplore.
+// Each batch in one spelling is run again with another program writing at
+// each destination while its encode runs, except where every destination is its
+// source (a plain --overwrite). What that tests is how an encode is put at its
+// destination, which the spelling does not change. The answer to prompts is
+// left to dsExplore.
 func dsBatches(names []string) []dsBatch {
 	var batches []dsBatch
 	for mask := 1; mask < 1<<len(names); mask++ {
@@ -585,9 +678,14 @@ func dsBatches(names []string) []dsBatch {
 		for _, format := range []string{"", "mp4"} {
 			for _, inPlace := range []bool{false, true} {
 				for _, mixed := range []bool{false, true} {
-					batches = append(batches, dsBatch{names: names, mixed: mixed, selected: selected, format: format, inPlace: inPlace, slots: 1})
-					if count > 1 {
-						batches = append(batches, dsBatch{names: names, mixed: mixed, selected: selected, format: format, inPlace: inPlace, slots: count})
+					for _, arrive := range []bool{false, true} {
+						if arrive && (mixed || inPlace && format == "") {
+							continue
+						}
+						batches = append(batches, dsBatch{names: names, mixed: mixed, selected: selected, format: format, inPlace: inPlace, slots: 1, arrive: arrive})
+						if count > 1 {
+							batches = append(batches, dsBatch{names: names, mixed: mixed, selected: selected, format: format, inPlace: inPlace, slots: count, arrive: arrive})
+						}
 					}
 				}
 			}
@@ -597,14 +695,18 @@ func dsBatches(names []string) []dsBatch {
 }
 
 type dsOutcome struct {
-	runs     int
+	runs     int // batches in which only fideo writes
+	arrivals int // batches in which another program writes at each destination
 	dirs     int
 	skipped  int // directories the filesystem cannot hold as that many files
 	failures []dsResult
 }
 
 // dsExplore runs every batch, answering Overwrite to every prompt and, where a
-// prompt came up, again answering Skip.
+// prompt came up, again answering Skip. A batch where another program writes
+// is not run again with Skip: a skipped file is never started, so every encode
+// that is goes to a name that was free, and a file written at a free name is
+// tested in the run with Overwrite as well.
 func dsExplore(t *testing.T) dsOutcome {
 	t.Helper()
 	dirs := dsDirectories()
@@ -666,12 +768,16 @@ func dsExplore(t *testing.T) dsOutcome {
 							return
 						}
 						mu.Lock()
-						out.runs++
+						if b.arrive {
+							out.arrivals++
+						} else {
+							out.runs++
+						}
 						if len(res.broken) > 0 {
 							out.failures = append(out.failures, res)
 						}
 						mu.Unlock()
-						if res.prompts == 0 {
+						if res.prompts == 0 || b.arrive {
 							break // with no prompt, Skip is the same run
 						}
 					}
@@ -694,6 +800,13 @@ func dsExplore(t *testing.T) dsOutcome {
 		return a.b.key() < b.b.key()
 	})
 	return out
+}
+
+func dsBit(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
 
 // dsFilesystem says how the filesystem under the test's directory treats names.
@@ -722,8 +835,8 @@ func TestDestinationsExplore(t *testing.T) {
 	began := time.Now()
 	t.Chdir(t.TempDir()) // where dsExplore puts its directories, so that they can be named relative
 	out := dsExplore(t)
-	t.Logf("%d batches over %d directories of 1 to 3 videos in %s; %d directories left out, as this filesystem does not hold their names as separate files",
-		out.runs, out.dirs, time.Since(began).Round(time.Millisecond), out.skipped)
+	t.Logf("%d batches over %d directories of 1 to 3 videos, and %d more with another program writing at each destination, in %s; %d directories left out, as this filesystem does not hold their names as separate files",
+		out.runs, out.dirs, out.arrivals, time.Since(began).Round(time.Millisecond), out.skipped)
 	t.Logf("this filesystem %s", dsFilesystem(t))
 
 	baseline := map[string]bool{}
@@ -740,6 +853,7 @@ func TestDestinationsExplore(t *testing.T) {
 	for _, p := range dsProperties {
 		var first *dsResult
 		count, fresh := 0, 0
+		var freshIn [2][2]int // fresh batches by [inPlace][arrive]
 		for i := range out.failures {
 			res := &out.failures[i]
 			if _, hit := res.broken[p.name]; !hit {
@@ -750,6 +864,7 @@ func TestDestinationsExplore(t *testing.T) {
 			record = append(record, line)
 			if !baseline[line] {
 				fresh++
+				freshIn[dsBit(res.b.inPlace)][dsBit(res.b.arrive)]++
 			}
 			if first == nil {
 				first = res
@@ -759,7 +874,8 @@ func TestDestinationsExplore(t *testing.T) {
 			continue
 		}
 		if fresh > 0 && len(baseline) > 0 {
-			t.Logf("BROKEN-NEW %s", p.name)
+			t.Logf("BROKEN-NEW %s in %d out_ batches (%d with another program writing) and %d --overwrite batches (%d with another program writing)",
+				p.name, freshIn[0][0]+freshIn[0][1], freshIn[0][1], freshIn[1][0]+freshIn[1][1], freshIn[1][1])
 		}
 		// The same break reads differently with and without --overwrite, so show
 		// the smallest batch of the other kind as well.

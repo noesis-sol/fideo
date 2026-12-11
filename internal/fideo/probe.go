@@ -20,9 +20,10 @@ type videoMetadata struct {
 	height   string
 	bitrate  string // raw bps as reported by ffprobe; may be "N/A" or empty
 	duration float64
-	// streams are the source's real video, audio and subtitle streams, in input
-	// order. Data tracks, attachments and cover art are left out: an iPhone .mov
-	// carries several data tracks that no output needs.
+	// streams are the source's real video, audio and subtitle streams and its
+	// attachments (the fonts of a Matroska file's ASS subtitles), in input order.
+	// Data tracks and cover art are left out: an iPhone .mov carries several data
+	// tracks that no output needs.
 	streams []sourceStream
 }
 
@@ -33,6 +34,7 @@ const (
 	videoStream streamKind = iota
 	audioStream
 	subtitleStream
+	attachmentStream
 )
 
 // sourceStream is one stream of the source: its index in the input file, its
@@ -149,11 +151,12 @@ func parseProbeOutput(out []byte) (videoMetadata, error) {
 }
 
 // streamKinds maps ffprobe's codec_type to the kinds an encode carries. Data
-// and attachment streams have no entry.
+// streams have no entry.
 var streamKinds = map[string]streamKind{
-	"video":    videoStream,
-	"audio":    audioStream,
-	"subtitle": subtitleStream,
+	"video":      videoStream,
+	"audio":      audioStream,
+	"subtitle":   subtitleStream,
+	"attachment": attachmentStream,
 }
 
 // formatVideoInfo renders the user-facing one-line summary from probed metadata.

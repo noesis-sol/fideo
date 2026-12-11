@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 )
@@ -13,20 +14,23 @@ import (
 // TestFinishInPlaceLeavesAnArrivalAlone pins fideo-8lb: a --format conversion
 // whose destination was free when the encode started must not replace a file
 // that another program put there since. Only an Overwrite answer for the file
-// at the destination lets the conversion replace it.
+// at the destination lets the conversion replace it, and only that file
+// (fideo-3qq): one swapped in for it during the encode is left alone.
 func TestFinishInPlaceLeavesAnArrivalAlone(t *testing.T) {
 	tests := []struct {
 		name     string
 		atDest   bool // a file is at clip.mp4 when the encode finishes
 		linked   bool // clip.mp4 is a hard link to clip.mov
-		agreed   bool
+		agreed   string
 		replaced bool // clip.mp4 ends as the re-encode and clip.mov is removed
 	}{
-		{"destination still free", false, false, false, true},
-		{"a file arrived, not agreed", true, false, false, false},
-		{"the agreed file is still there", true, false, true, true},
-		{"agreed, and the file has gone", false, false, true, true},
-		{"the destination is another name of the source", false, true, false, true},
+		{"destination still free", false, false, "", true},
+		{"a file arrived, not agreed", true, false, "", false},
+		{"the agreed file is still there", true, false, "it", true},
+		{"agreed, and the file has gone", false, false, "gone", true},
+		{"agreed, and another file was swapped in", true, false, "swapped", false},
+		{"agreed, and the file was written over", false, false, "rewritten", false},
+		{"the destination is another name of the source", false, true, "", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -36,7 +40,36 @@ func TestFinishInPlaceLeavesAnArrivalAlone(t *testing.T) {
 			tmp := tempOutputPath(dest, src)
 			writeSized(t, src, 200, 's')
 			writeSized(t, tmp, 100, 't')
-			if tt.atDest {
+			var agreed os.FileInfo
+			if tt.agreed != "" {
+				// The file the prompt was about, looked up as the prompt does.
+				writeSized(t, dest, 300, 'a')
+				agreed = lstat(t, dest)
+				if err := os.Remove(dest); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch {
+			case tt.agreed == "it":
+				writeSized(t, dest, 300, 'n')
+				agreed = lstat(t, dest)
+			case tt.agreed == "rewritten":
+				writeSized(t, dest, 300, 'a')
+				agreed = lstat(t, dest)
+				f, err := os.OpenFile(dest, os.O_WRONLY|os.O_TRUNC, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.Write([]byte(strings.Repeat("n", 300))); err != nil {
+					t.Fatal(err)
+				}
+				f.Close()
+				// As time passes between the prompt and the rewrite, whatever the clock's grain.
+				later := agreed.ModTime().Add(time.Second)
+				if err := os.Chtimes(dest, later, later); err != nil {
+					t.Fatal(err)
+				}
+			case tt.atDest:
 				writeSized(t, dest, 300, 'n')
 			}
 			if tt.linked {
@@ -45,7 +78,7 @@ func TestFinishInPlaceLeavesAnArrivalAlone(t *testing.T) {
 				}
 			}
 
-			_, err := finishInPlace(tmp, dest, src, tt.agreed)
+			_, err := finishInPlace(tmp, dest, src, lookedUp(t, src), agreed)
 
 			if pathExists(tmp) {
 				t.Errorf("scratch file %s left behind", filepath.Base(tmp))
@@ -81,7 +114,7 @@ func TestFinishInPlaceLeavesAnArrivalAlone(t *testing.T) {
 type agreementLauncher struct{ agreed map[int]bool }
 
 func (l *agreementLauncher) launch(m model, idx int, _ context.Context, _ context.CancelFunc, _ int) tea.Cmd {
-	l.agreed[idx] = m.files[idx].overwriteAgreed
+	l.agreed[idx] = m.files[idx].overwriteAgreed != nil
 	return func() tea.Msg { return nil }
 }
 
@@ -124,4 +157,13 @@ func TestOnlyAnOverwriteAnswerAgreesToReplace(t *testing.T) {
 	if agreed, started := l.agreed[0]; !started || agreed {
 		t.Errorf("a.mov's second run needed no prompt, so it must not be free to replace a.mp4 (started %v, agreed %v)", started, agreed)
 	}
+}
+
+func lstat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	fi, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi
 }

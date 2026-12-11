@@ -6,22 +6,27 @@ Fideo is a terminal user interface (TUI) application for compressing video files
 
 ## Language
 
-**Go 1.24.0**
+**Go 1.27.0** (toolchain go1.27.1, from go.mod)
 
 ## Libraries Used
 
 ### Charm Ecosystem
 - **github.com/charmbracelet/bubbletea** v1.3.10 - Elm-inspired TUI framework (main architecture)
-- **github.com/charmbracelet/bubbles** v0.21.0 - Reusable TUI components (progress bar)
+- **github.com/charmbracelet/bubbles** v1.0.0 - Reusable TUI components (progress bar)
 - **github.com/charmbracelet/lipgloss** v1.1.0 - Style definitions and terminal styling
 - **github.com/charmbracelet/harmonica** v0.2.0 - Spring-based animations
-- **github.com/charmbracelet/colorprofile** v0.2.3 - Color profile detection
-- **github.com/charmbracelet/x/ansi** v0.10.1 - ANSI escape code utilities
-- **github.com/charmbracelet/x/cellbuf** v0.0.13 - Terminal cell buffer
-- **github.com/charmbracelet/x/term** v0.2.1 - Terminal utilities
+- **github.com/charmbracelet/colorprofile** v0.4.3 - Color profile detection
+- **github.com/charmbracelet/x/ansi** v0.11.8 - ANSI escape code utilities
+- **github.com/charmbracelet/x/cellbuf** v0.0.15 - Terminal cell buffer
+- **github.com/charmbracelet/x/term** v0.2.2 - Terminal utilities
 
 ### Other Dependencies
-- **github.com/lucasb-eyer/go-colorful** v1.2.0 - Color manipulation and interpolation
+- **github.com/lucasb-eyer/go-colorful** v1.4.1 - Color manipulation and interpolation
+- **golang.org/x/sys** v0.47.0 - The no-replace rename (`renameExclusive`):
+  `renamex_np` with `RENAME_EXCL` on macOS, `renameat2` with `RENAME_NOREPLACE`
+  on Linux, `MoveFileEx` on Windows
+- Test only: **github.com/creack/pty** v1.1.24 (the TUI end-to-end tests) and
+  **github.com/google/go-cmp** v0.7.0
 
 ## Key Features
 
@@ -43,7 +48,8 @@ Fideo is a terminal user interface (TUI) application for compressing video files
   as text names a different directory than the system does. The last name is
   never resolved, so a source that is a symlink is still replaced as itself
 - Every video, audio and subtitle stream is carried, not only the first video
-  and audio (see Streams under ffmpeg Settings Used)
+  and audio, and an mkv output also keeps the source's attachments (the fonts
+  of ASS subtitles). See Streams under ffmpeg Settings Used
 - Output format conversion (mp4/mov/mkv/webm) and size presets (`--size`)
 - Optional hardware-accelerated encoding (`--hw`: VideoToolbox/NVENC/QSV/AMF)
 - In-place replacement (`--overwrite`): replace each source with its compressed
@@ -54,7 +60,14 @@ Fideo is a terminal user interface (TUI) application for compressing video files
   Enter answers it only once it has been up for `promptSettle` (400ms): enter
   also starts a batch and answers the previous prompt, so a double-tapped enter
   would otherwise overwrite a file whose prompt was never read. The answer is
-  applied on the key press itself, which closes the prompt in the same step
+  applied on the key press itself, which closes the prompt in the same step.
+  An Overwrite answer covers only the file the prompt showed
+  (`model.promptedFile`, looked up when the prompt went up). The answer starts
+  the file only while that entry is unchanged (same file, size and modification
+  time). If another file has taken the name since, the file was written over, or
+  it is gone, `fillSlots` decides again: it asks about what is there now,
+  refuses an `out_` name that has become a link to the source, or starts the
+  encode when the name is free
 - `--version` prints the version Go stamps from git at build time (the tag at a
   tagged commit, a pseudo-version past it, `+dirty` with uncommitted changes;
   `versionString` in version.go), so a release needs no `-ldflags` step
@@ -113,6 +126,10 @@ fideo/
 │       ├── discover.go  # videoFile + fileStatus enum, findVideos, collectVideosFromPattern
 │       ├── probe.go     # videoMetadata + ffprobe (single-call) + formatVideoInfo
 │       ├── encode.go    # videoService, buildFFmpegCommand, processFile worker, streamProgress/drainStderr
+│       ├── dests.go     # lookup, dest, mayBeOne: which output and --overwrite destinations may be one file
+│       ├── rename_*.go  # renameExclusive per OS (darwin, linux, windows, other): the no-replace rename
+│       ├── atime_*.go   # accessTime per OS, for copyFileAttrs
+│       ├── version.go   # versionString: the version Go stamps from git
 │       ├── *_test.go    # unit tests beside the code (see Testing)
 │       ├── model.go     # Bubble Tea model, msg types, Init, Update dispatch
 │       ├── handlers.go  # handleX methods, fillSlots state machine, batchSettled predicate
@@ -166,6 +183,11 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
   (`isFileEntry`, an `os.Lstat`, in production), so whether a scan skips an
   `out_` file is tested both for a filesystem that folds case, ß/SS and the two
   Unicode forms of é into one name and for one that keeps them apart.
+  The destination checks (naming `out_` files, refusing two `--overwrite`
+  sources with one destination) ask the filesystem through `model.look`, a
+  `lookup` whose zero value calls `os.Stat` and `os.Lstat`. A test puts counting
+  stand-ins there, so `dests_cost_test.go` pins that a batch costs a few lookups
+  per file, not one per pair of files.
 
 - **Integration tests** — `go test -tags=integration ./...`. Behind the
   `integration` build tag: they generate a tiny clip, run a real ffmpeg encode end
@@ -194,8 +216,8 @@ Tests live beside the code in `internal/fideo` (white-box, `package fideo`).
 
 - **Exhaustive output-name check** — `scripts/verify-destinations.sh`, behind the
   `formal` build tag and run by `scripts/check-full.sh`. Run it after any change
-  to how output paths are chosen or compared, or to how command-line paths become
-  rows. Its result depends on the host filesystem. The
+  to how output paths are chosen, compared or put in place, or to how
+  command-line paths become rows. Its result depends on the host filesystem. The
   `verify-output-destinations` skill has the details.
 
 - **Local Linux reproduction** — `docker build -f Dockerfile.test -t fideo-test .`
@@ -237,15 +259,26 @@ encode.go (`ffmpegArgs` / `profileFor`).
   accepts, so a 5.1(side) AC3/DTS track from an MKV becomes 5.1 instead of
   failing to open the encoder ("Invalid channel layout 5.1(side)")
 - Streams: the probe lists every stream in one ffprobe call (`-of json`), and
-  `videoMetadata.streams` keeps the real video, audio and subtitle streams (no
-  data tracks, attachments or cover art). A source with one video and at most
-  one audio stream and no subtitle gets no `-map`, the same arguments as before
-  streams were counted. Any other source has each counted stream mapped by index
-  (`planStreams`), and every video and audio stream is encoded the way a lone one
-  is. Subtitles: mp4/mov/m4v take text subtitles as `mov_text`, webm as `webvtt`;
-  mkv copies subrip/ass/ssa/webvtt and the bitmap formats (PGS, DVD, DVB) and
-  converts `mov_text` to srt; avi and unknown containers take none. A bitmap
-  subtitle cannot become text. What the container cannot hold is handled in
+  `videoMetadata.streams` keeps the real video, audio, subtitle and attachment
+  streams (no data tracks or cover art). A source with at most one video and
+  one audio stream, no subtitle, and no attachment the output can hold gets no
+  `-map`, the same arguments as before streams were counted. Any other source
+  has each carried stream mapped by index (`planStreams`), and every video and
+  audio stream is encoded the way a lone one is. Attachments (the fonts of ASS
+  subtitles) are copied into mkv, the only container with
+  `containerProfile.attachments`, and left out of the others without a note.
+  Subtitles: `containerProfile.subtitles` maps each source codec the container
+  can hold to the codec that carries it, built by `textAs` for the text formats
+  ffmpeg can decode (`textSubtitleCodecs`, `eia_608` closed captions among
+  them). mp4 and m4v take every text subtitle as `mov_text`. mov does the same
+  but copies `eia_608` as a closed caption track. webm takes text as `webvtt`.
+  mkv (`matroskaSubtitles`) copies subrip, ass, ssa, webvtt and the bitmap
+  formats (PGS, DVD, DVB), converts other text (`mov_text`, `eia_608`) to srt,
+  and converts an `xsub` bitmap to `dvd_subtitle`. avi takes only `xsub`, as it
+  is. Unknown containers take none. A bitmap subtitle cannot become text, and
+  ffmpeg cannot decode `ttml`, `dvb_teletext`, `hdmv_text_subtitle`,
+  `arib_caption` or `ivtv_vbi`, so no container takes those. What the
+  container cannot hold is handled in
   `processFile` (`dropNote`): under `--overwrite` the source is not encoded at
   all and its row is done with the note `kept original: mp4 cannot hold subtitle
   track 1 (hdmv_pgs_subtitle)`; an `out_` copy is made without that stream and
@@ -257,22 +290,42 @@ encode.go (`ffmpegArgs` / `profileFor`).
   cap at 2 concurrent jobs
 - Output: written next to the source with an `out_` prefix, with collision-safe
   naming within a batch. With `--overwrite`, the source file is replaced in place
-  instead: ffmpeg encodes to a hidden `.…fideo-tmp` scratch file next to the
-  destination, which is put in place on success (and the original removed if
-  `--format` changed its extension). How it is put in place depends on consent
-  (`finishInPlace`): a plain `--overwrite`, a destination that is another name of
-  the source, or a destination the user chose Overwrite for at the prompt
-  (`videoFile.overwriteAgreed`, set by `startFile` for each launch) gets an atomic
-  rename over it. Any other `--format` conversion had a free destination when it
-  started, so it lands only if that name is still free (`renameNoReplace`:
-  `os.Link`, then the scratch file removed). A file another program put there
-  during the encode is left alone, the source is kept, and the row errors with
-  `kept clip.mov: clip.mp4 appeared during the encode, and was left alone`. Where
-  hard links are refused (FAT, exFAT, some network shares) it looks with
-  `os.Lstat` and then renames, which leaves a short window. Before the rename the
-  scratch file takes the source's permission bits and access/modification times
-  (`copyFileAttrs`), so a private `0600` clip isn't republished world-readable; the scratch file
-  itself is pre-created owner-only (`createScratch`), so it isn't readable by others mid-encode either. When the destination is
+  instead. Every encode, an `out_` one too, has ffmpeg write a hidden
+  `.…fideo-tmp` scratch file next to the destination, and only a clean encode
+  is put at the destination: ffmpeg cannot read and write one file, and an
+  `out_` file that ffmpeg wrote directly would truncate a file that appeared at
+  that name after the batch looked. `createScratch` makes the scratch file before
+  ffmpeg starts. In place it is owner-only (`0600`), so a private clip's
+  re-encode is not readable by others mid-encode. For an `out_` file it is
+  `0666` minus the umask, the mode ffmpeg would have given it.
+  `placeOutput` puts the scratch file at the destination. It replaces what is
+  there only while that is the file the user chose Overwrite for at the prompt,
+  unchanged: `videoFile.overwriteAgreed` is the `os.FileInfo` the prompt showed
+  (set by `startFile` for each launch, nil for a launch with no Overwrite
+  answer), and `unchanged` compares file, size and modification time.
+  Otherwise the name must still be free (`renameNoReplace`). It tries
+  `os.Link` and then removes the scratch name. Where hard links are refused
+  (FAT, exFAT, some network shares) it tries the platform's no-replace rename
+  (`renameExclusive`, in the `rename_*.go` files). Where that is refused too
+  (exFAT on macOS, a Linux kernel or filesystem without `RENAME_NOREPLACE`, any
+  other OS) it looks with `os.Lstat` and then renames, which leaves a short
+  window. A file another program put at the destination during the encode is
+  left alone, and the row errors with `out_clip.mp4 appeared during the encode,
+  and was left alone`; in place the source is kept too, with `kept clip.mov:
+  clip.mp4 appeared during the encode, and was left alone`. In place
+  (`finishInPlace`), a plain `--overwrite` or a destination that is another
+  name of the source gets an atomic rename over it, and the original is
+  removed if `--format` changed its extension. The worker looks the source up
+  before anything reads it (`lookSource`: the entry, and the file a symlink
+  names), and `finishInPlace` replaces or removes it only while both are
+  unchanged (`sourceLook.still`). A source that another program wrote over or
+  replaced during the encode is left as it is, nothing is placed, and the row
+  errors with `kept clip.mov: it changed during the encode, and was left
+  alone`. A source that cannot be looked up at the start errors with `failed
+  to look up source: …`. Before the rename the scratch
+  file takes the source's permission bits and access/modification times
+  (`copyFileAttrs`), so a private `0600` clip isn't republished
+  world-readable. When the destination is
   the source itself and the re-encode is no smaller than it, the scratch file is
   discarded and the original kept, with a note on its row (`finishInPlace`); a
   `--format` conversion is applied whatever its size. The original is also kept,
@@ -297,17 +350,25 @@ encode.go (`ffmpegArgs` / `profileFor`).
   prompts before clobbering it. Two selected sources that would map to the same
   in-place destination (e.g. `clip.mov` and `clip.mp4` under `--format mp4`) are
   refused with a per-file error — there is no safe disambiguation in this mode —
-  while the rest of the batch proceeds (see `markInPlaceCollisions`, which
-  compares every pair). Whether two destinations are one file is the
-  filesystem's to say, never the spelling's (`sameDestination`): case, the two
-  Unicode forms of a letter, ß and SS, and a directory reached through a symlink
-  or by an absolute and a relative path all spell one file differently. When both
-  destinations are on disk and can be looked up, `os.SameFile` answers. Otherwise
-  the source is asked, re-spelled with the other destination's name, through
-  `sameEntry` (`os.Lstat`). So `clip.MOV` / `clip.mov` collide only where the
-  filesystem makes them one file, and a case-sensitive filesystem lets both
-  through. `resolveOutputPath` asks the same question, so an `out_` name is taken
-  when it may be one file with another file's output.
+  while the rest of the batch proceeds (`markInPlaceCollisions`). Whether two
+  destinations are one file is the filesystem's to say, never the spelling's
+  (`lookup.mayBeOne` in dests.go): case, the two Unicode forms of a letter, ß
+  and SS, and a directory reached through a symlink or by an absolute and a
+  relative path all spell one file differently. When both destinations are on
+  disk and can be looked up, `os.SameFile` answers. Otherwise this
+  destination's name is taken apart the way the other one was built from its
+  source (`shape.source`), and `os.Lstat` says whether the name left is that
+  source. The tail is matched rune by rune, so a Kelvin sign (three bytes)
+  matches `k`. So `clip.MOV` / `clip.mov` collide only
+  where the filesystem makes them one file, and a case-sensitive filesystem lets
+  both through. `resolveOutputPath` asks the same question, so an `out_` name is
+  taken when it may be one file with another file's output. Each destination is
+  looked up once (`lookup.dest`; `fillSlots` keeps an `out_` claim's lookup on
+  `videoFile.claim`), and `mayBeOne` asks once per name shape rather than once
+  per other file, so a batch costs a few lookups per file, not one per pair.
+  A kept lookup (`dest.kept`) is never read as "a different file": an agreed
+  Overwrite renames the new output over the claimed name, so `mayBeOne` asks
+  through the source instead.
 
 ## Rendering & Performance Notes
 

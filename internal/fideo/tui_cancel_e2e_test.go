@@ -19,7 +19,7 @@ import (
 )
 
 // The cancel tests stop an encode part-way, from the keyboard or with a signal,
-// and check what is left: no partial out_ or scratch file, an untouched source,
+// and check what is left: no partial scratch file, an untouched source,
 // no ffmpeg child, and a terminal handed back in the state it was found in.
 // They reuse the pty harness of tui_e2e_test.go.
 
@@ -47,7 +47,7 @@ func TestTUICancel(t *testing.T) {
 
 		app := startTUI(t, bin, dir, "clip.mp4")
 		app.waitForMatch(0, encodingStarted)
-		requireFile(t, filepath.Join(dir, "out_clip.mp4"))
+		requireFile(t, tempOutputPath(filepath.Join(dir, "out_clip.mp4"), filepath.Join(dir, "clip.mp4"))) // what an out_ encode writes until it ends
 		mark := app.mark()
 		app.send("c")
 		app.waitForMatch(mark, regexp.MustCompile("enter start"))
@@ -89,7 +89,7 @@ func TestTUICancel(t *testing.T) {
 
 			app := startTUI(t, bin, dir, "clip.mp4")
 			app.waitForMatch(0, encodingStarted)
-			requireFile(t, filepath.Join(dir, "out_clip.mp4"))
+			requireFile(t, tempOutputPath(filepath.Join(dir, "out_clip.mp4"), filepath.Join(dir, "clip.mp4"))) // what an out_ encode writes until it ends
 			ffmpeg := ffmpegChild(t, app.cmd.Process.Pid)
 			mark := app.mark()
 			if err := app.cmd.Process.Signal(sig); err != nil {

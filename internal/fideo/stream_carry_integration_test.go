@@ -4,7 +4,9 @@ package fideo
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -131,6 +133,235 @@ func TestUncarriableStreamIntegration(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestFontAttachmentIntegration runs the worker on a Matroska film whose ASS
+// subtitle comes with its font as an attachment. Kept in Matroska, under
+// --overwrite and as an out_ copy, the font is carried byte for byte. Converted
+// to mp4, which cannot hold an attachment, the encode goes ahead without it:
+// the ASS styling the font served becomes plain mov_text anyway.
+func TestFontAttachmentIntegration(t *testing.T) {
+	requireBinaries(t, "ffmpeg", "ffprobe")
+	tests := []struct {
+		name      string
+		inPlace   bool
+		format    string
+		result    string
+		wantFiles []string
+		wantFonts bool
+	}{
+		{"overwrite in mkv keeps the font", true, "", "film.mkv", []string{"film.mkv"}, true},
+		{"out_ mkv copy keeps the font", false, "", "out_film.mkv", []string{"film.mkv", "out_film.mkv"}, true},
+		{"overwrite to mp4 goes ahead without it", true, "mp4", "film.mp4", []string{"film.mp4"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			src, font := makeFontFilm(t, dir)
+			cfg := workerTestConfig()
+			cfg.inPlace = tt.inPlace
+			cfg.outputFormat = tt.format
+			msgs := runWorker(t, cfg, src)
+
+			if d, ok := msgs[len(msgs)-1].(doneMsg); !ok || d.note != "" {
+				t.Fatalf("last message = %#v, want a doneMsg with no note", msgs[len(msgs)-1])
+			}
+			if got := dirNames(t, dir); !slices.Equal(got, tt.wantFiles) {
+				t.Errorf("directory holds %v, want %v", got, tt.wantFiles)
+			}
+			result := filepath.Join(dir, tt.result)
+			want := map[string]int{"video": 1, "audio": 1, "subtitle": 1}
+			var wantFonts []string
+			if tt.wantFonts {
+				want["attachment"] = 1
+				wantFonts = []string{font}
+			}
+			if got := streamTypes(t, result); !mapsEqual(got, want) {
+				t.Errorf("%s holds %v, want %v", tt.result, got, want)
+			}
+			if got := attachments(t, result); !slices.Equal(got, wantFonts) {
+				t.Errorf("%s attachments = %v, want %v", tt.result, got, wantFonts)
+			}
+		})
+	}
+}
+
+// TestClosedCaptionsIntegration encodes a QuickTime film with an EIA-608
+// closed caption track into each container with the real ffmpeg: mov keeps it
+// as closed captions, the others get it as their text subtitle format, and in
+// every one the caption still reads "hello". AVI cannot hold it. Under
+// --overwrite the film is replaced with its captions, not kept unencoded.
+func TestClosedCaptionsIntegration(t *testing.T) {
+	requireBinaries(t, "ffmpeg", "ffprobe")
+	src := makeCaptionedFilm(t, t.TempDir())
+	want := map[string]string{"mp4": "mov_text", "mov": "eia_608", "m4v": "mov_text", "mkv": "subrip", "webm": "webvtt"}
+	for c, codec := range want {
+		t.Run(c, func(t *testing.T) {
+			out := encodeClip(t, src, filepath.Join(t.TempDir(), "out."+c), "240")
+			if got := subtitleCodecs(t, out); !slices.Equal(got, []string{codec}) {
+				t.Errorf("%s subtitles = %v, want [%s]", filepath.Base(out), got, codec)
+			}
+			if text := subtitleText(t, out); !strings.Contains(text, "hello") {
+				t.Errorf("%s caption reads %q, want hello", filepath.Base(out), text)
+			}
+		})
+	}
+
+	t.Run("overwrite", func(t *testing.T) {
+		dir := t.TempDir()
+		src := makeCaptionedFilm(t, dir)
+		cfg := workerTestConfig()
+		cfg.inPlace = true
+		msgs := runWorker(t, cfg, src)
+		if d, ok := msgs[len(msgs)-1].(doneMsg); !ok || d.note != "" {
+			t.Fatalf("last message = %#v, want a doneMsg with no note", msgs[len(msgs)-1])
+		}
+		if got := subtitleCodecs(t, src); !slices.Equal(got, []string{"eia_608"}) {
+			t.Errorf("film.mov subtitles after --overwrite = %v, want [eia_608]", got)
+		}
+	})
+}
+
+// TestXSubIntegration encodes a DivX AVI with an XSUB bitmap subtitle with the
+// real ffmpeg: an AVI keeps it as it is, Matroska gets it as a DVD subtitle,
+// and in both ffmpeg still decodes a shown picture from it.
+func TestXSubIntegration(t *testing.T) {
+	requireBinaries(t, "ffmpeg", "ffprobe")
+	src := makeXSubFilm(t, t.TempDir())
+	for c, codec := range map[string]string{"avi": "xsub", "mkv": "dvd_subtitle"} {
+		t.Run(c, func(t *testing.T) {
+			out := encodeClip(t, src, filepath.Join(t.TempDir(), "out."+c), "240")
+			if got := subtitleCodecs(t, out); !slices.Equal(got, []string{codec}) {
+				t.Errorf("%s subtitles = %v, want [%s]", filepath.Base(out), got, codec)
+			}
+			frames, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "s:0",
+				"-show_frames", "-of", "compact", out).Output()
+			if err != nil {
+				t.Fatalf("decoding the subtitle of %s failed: %v", filepath.Base(out), withStderr(err))
+			}
+			if !strings.Contains(string(frames), "num_rects=1") {
+				t.Errorf("%s subtitle shows no picture; decoded frames:\n%s", filepath.Base(out), frames)
+			}
+		})
+	}
+}
+
+// makeXSubFilm writes a 1s AVI at dir/film.avi with an MPEG-4 video and an XSUB
+// subtitle. ffmpeg's XSUB encoder takes a DVD subtitle, not the PGS one
+// writePGS makes, so the bitmap goes through DVD first.
+func makeXSubFilm(t *testing.T, dir string) string {
+	t.Helper()
+	tmp := t.TempDir()
+	sup, dvd := filepath.Join(tmp, "sub.sup"), filepath.Join(tmp, "dvd.mkv")
+	writePGS(t, sup, 320, 240)
+	path := filepath.Join(dir, "film.avi")
+	for _, args := range [][]string{
+		{"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=1", "-i", sup,
+			"-map", "0", "-map", "1", "-c:v", "mpeg4", "-c:s", "dvd_subtitle", dvd},
+		{"-i", dvd, "-map", "0", "-c:v", "copy", "-c:s", "xsub", path},
+	} {
+		gen := exec.Command("ffmpeg", append([]string{"-hide_banner", "-loglevel", "error", "-y"}, args...)...)
+		if out, err := gen.CombinedOutput(); err != nil {
+			t.Fatalf("generating film.avi failed: %v\n%s", err, out)
+		}
+	}
+	return path
+}
+
+// makeCaptionedFilm writes a 2s lossless QuickTime film at dir/film.mov with
+// one video, one audio track and an EIA-608 closed caption track that shows
+// "hello" from 0.5s. ffmpeg has no EIA-608 encoder, so the caption bytes are
+// written by hand as a Scenarist (SCC) file: resume caption loading, erase,
+// a row preamble, the text with odd parity, end of caption; then erase.
+func makeCaptionedFilm(t *testing.T, dir string) string {
+	t.Helper()
+	scc := filepath.Join(t.TempDir(), "cc.scc")
+	captions := "Scenarist_SCC V1.0\n\n" +
+		"00:00:00:15\t9420 9420 94ae 94ae 94d0 94d0 68e5 ecec ef80 942f 942f\n\n" +
+		"00:00:01:15\t942c 942c\n\n"
+	if err := os.WriteFile(scc, []byte(captions), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "film.mov")
+	gen := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=2",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-i", scc,
+		"-map", "0", "-map", "1", "-map", "2",
+		"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-c:s", "copy", path)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generating film.mov failed: %v\n%s", err, out)
+	}
+	return path
+}
+
+// subtitleCodecs lists the codecs of path's subtitle streams, as ffprobe
+// reports them.
+func subtitleCodecs(t *testing.T, path string) []string {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "s",
+		"-show_entries", "stream=codec_name", "-of", "csv=p=0", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe %s failed: %v", filepath.Base(path), withStderr(err))
+	}
+	return strings.Fields(string(out))
+}
+
+// subtitleText decodes path's first subtitle stream to SubRip with ffmpeg and
+// returns it.
+func subtitleText(t *testing.T, path string) string {
+	t.Helper()
+	out, err := exec.Command("ffmpeg", "-v", "error", "-i", path, "-map", "0:s:0", "-f", "srt", "-").Output()
+	if err != nil {
+		t.Fatalf("decoding the subtitle of %s failed: %v", filepath.Base(path), withStderr(err))
+	}
+	return string(out)
+}
+
+// makeFontFilm writes a 1s lossless Matroska film at dir/film.mkv with one
+// video, one audio track, an ASS subtitle and a font attachment, and returns
+// its path and the attachment as attachments reports it.
+func makeFontFilm(t *testing.T, dir string) (string, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	srt := filepath.Join(tmp, "sub.srt")
+	if err := os.WriteFile(srt, []byte("1\n00:00:00,100 --> 00:00:00,900\nhello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	font := []byte("not a real font, but carried byte for byte all the same")
+	fontPath := filepath.Join(tmp, "Fideo.ttf")
+	if err := os.WriteFile(fontPath, font, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "film.mkv")
+	gen := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=1",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-i", srt,
+		"-map", "0", "-map", "1", "-map", "2",
+		"-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-c:s", "ass",
+		"-attach", fontPath, "-metadata:s:t", "mimetype=application/x-truetype-font", path)
+	if out, err := gen.CombinedOutput(); err != nil {
+		t.Fatalf("generating film.mkv failed: %v\n%s", err, out)
+	}
+	return path, fmt.Sprintf("Fideo.ttf %x", sha256.Sum256(font))
+}
+
+// attachments lists path's attachments as "filename sha256", as ffprobe
+// reports them.
+func attachments(t *testing.T, path string) []string {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-v", "error", "-select_streams", "t", "-show_data_hash", "SHA256",
+		"-show_entries", "stream=extradata_hash:stream_tags=filename", "-of", "csv=p=0", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe %s failed: %v", filepath.Base(path), withStderr(err))
+	}
+	var got []string
+	for _, line := range strings.Fields(string(out)) {
+		hash, name, _ := strings.Cut(line, ",")
+		got = append(got, name+" "+strings.TrimPrefix(hash, "SHA256:"))
+	}
+	return got
 }
 
 // makeFilm writes a 1s Matroska film at dir/name. With pgs it holds one video,

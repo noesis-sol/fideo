@@ -8,34 +8,70 @@ import (
 )
 
 // TestSubtitleRules pins which source subtitle codec each output container can
-// hold, and how. The table was measured with ffmpeg 9: MP4/MOV/M4V take only
-// mov_text, WebM only WebVTT, AVI none; Matroska takes text and bitmap
-// subtitles as they are but not mov_text, which it gets as SubRip. A bitmap
-// subtitle cannot be converted to text.
+// hold, and how. Each row was measured with ffmpeg 9.0.2 by copying and by
+// converting a sample of the codec into each container, then decoding the
+// result with ffmpeg and, for mp4/mov, asking AVFoundation for its legible
+// tracks. A codec is carried where the result plays back as subtitles:
+//   - MP4/MOV/M4V take only mov_text, WebM only WebVTT, so every codec ffmpeg
+//     decodes to text is converted, subtitle file formats and EIA-608 closed
+//     captions included. MOV alone keeps closed captions as a caption track.
+//   - Matroska copies the text and bitmap subtitles it takes, converts other
+//     text to SubRip and an XSUB bitmap to a DVD one; AVI copies XSUB.
+//   - A bitmap cannot become text. ttml copies into mp4 and mov, but neither
+//     ffmpeg nor AVFoundation then shows it; dvb_teletext, hdmv_text_subtitle,
+//     arib_caption and ivtv_vbi have no decoder, so no result can be shown to
+//     play (the mov muxer even turns them into a data track). ssa and the
+//     legacy srt id have no sample to measure: ssa keeps its earlier rule.
 func TestSubtitleRules(t *testing.T) {
 	const no = "-"
-	codecs := []string{"subrip", "ass", "mov_text", "webvtt", "hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "eia_608"}
+	containers := []string{"mp4", "mov", "m4v", "webm", "mkv", "avi"}
+	textRow := []string{"mov_text", "mov_text", "mov_text", "webvtt", "srt", no}
+	copiedInMKV := []string{"mov_text", "mov_text", "mov_text", "webvtt", "copy", no}
+	bitmap := []string{no, no, no, no, "copy", no}
+	none := []string{no, no, no, no, no, no}
 	want := map[string][]string{
-		"mp4":  {"mov_text", "mov_text", "mov_text", "mov_text", no, no, no, no},
-		"mov":  {"mov_text", "mov_text", "mov_text", "mov_text", no, no, no, no},
-		"m4v":  {"mov_text", "mov_text", "mov_text", "mov_text", no, no, no, no},
-		"webm": {"webvtt", "webvtt", "webvtt", "webvtt", no, no, no, no},
-		"mkv":  {"copy", "copy", "srt", "copy", "copy", "copy", "copy", no},
-		"avi":  {no, no, no, no, no, no, no, no},
+		"subrip":             copiedInMKV,
+		"ass":                copiedInMKV,
+		"ssa":                copiedInMKV,
+		"webvtt":             copiedInMKV,
+		"mov_text":           textRow,
+		"text":               textRow,
+		"eia_608":            {"mov_text", "copy", "mov_text", "webvtt", "srt", no},
+		"jacosub":            textRow,
+		"microdvd":           textRow,
+		"mpl2":               textRow,
+		"pjs":                textRow,
+		"realtext":           textRow,
+		"sami":               textRow,
+		"stl":                textRow,
+		"subviewer":          textRow,
+		"subviewer1":         textRow,
+		"vplayer":            textRow,
+		"hdmv_pgs_subtitle":  bitmap,
+		"dvd_subtitle":       bitmap,
+		"dvb_subtitle":       bitmap,
+		"xsub":               {no, no, no, no, "dvd_subtitle", "copy"},
+		"ttml":               none,
+		"dvb_teletext":       none,
+		"hdmv_text_subtitle": none,
+		"arib_caption":       none,
+		"ivtv_vbi":           none,
+		"srt":                none,
+		"no_such_codec":      none,
 	}
-	for container, wants := range want {
-		p := profileFor(container)
-		for i, codec := range codecs {
-			got := no
-			if p.subtitle != nil {
-				if enc, ok := p.subtitle(codec); ok {
-					got = enc
-				}
+	for codec, wants := range want {
+		for i, container := range containers {
+			got, ok := profileFor(container).subtitles[codec]
+			if !ok {
+				got = no
 			}
 			if got != wants[i] {
 				t.Errorf("%s subtitle rule for %s = %s, want %s", container, codec, got, wants[i])
 			}
 		}
+	}
+	if subs := profileFor("flv").subtitles; len(subs) != 0 {
+		t.Errorf("an unknown container takes subtitles: %v", subs)
 	}
 }
 
@@ -69,9 +105,9 @@ func TestFFmpegArgsOneOfEachUnchanged(t *testing.T) {
 // in source order; the video, audio and filter arguments are the ones a lone
 // stream gets (they apply to every stream of their kind, the WebM aformat
 // included); each subtitle gets its own codec, numbered among the subtitles
-// that are carried.
+// that are carried. Attachments are mapped into Matroska and nowhere else.
 func TestFFmpegArgsCarryEveryStream(t *testing.T) {
-	v, a, s := videoStream, audioStream, subtitleStream
+	v, a, s, f := videoStream, audioStream, subtitleStream, attachmentStream
 	tests := []struct {
 		name    string
 		out     string
@@ -120,6 +156,39 @@ func TestFFmpegArgsCarryEveryStream(t *testing.T) {
 				"-vf", scaleFilter("1080"), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
 				"-progress", "pipe:1", "-loglevel", "error", "-y", "out.mkv"},
 		},
+		{
+			"fonts are mapped into mkv even with one video and one audio stream", "out.mkv", false,
+			[]sourceStream{{0, v, "h264"}, {1, a, "aac"}, {2, f, "ttf"}, {3, f, "otf"}},
+			[]string{"-i", "in.mkv", "-map", "0:0", "-map", "0:1", "-map", "0:2", "-map", "0:3",
+				"-c:v", "libx264", "-preset", "medium", "-crf", "28", "-threads", "4",
+				"-vf", scaleFilter("1080"), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+				"-progress", "pipe:1", "-loglevel", "error", "-y", "out.mkv"},
+		},
+		{
+			"fonts are left out of mp4 without a -map", "out.mp4", false,
+			[]sourceStream{{0, v, "h264"}, {1, a, "aac"}, {2, f, "ttf"}},
+			[]string{"-i", "in.mkv",
+				"-c:v", "libx264", "-preset", "medium", "-crf", "28", "-threads", "4",
+				"-vf", scaleFilter("1080"), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+				"-movflags", "+faststart", "-progress", "pipe:1", "-loglevel", "error", "-y", "out.mp4"},
+		},
+		{
+			"ASS converted into webm, its font left out", "out.webm", false,
+			[]sourceStream{{0, v, "h264"}, {1, a, "aac"}, {2, s, "ass"}, {3, f, "ttf"}},
+			[]string{"-i", "in.mkv", "-map", "0:0", "-map", "0:1", "-map", "0:2", "-c:s:0", "webvtt",
+				"-c:v", "libvpx-vp9", "-crf", "28", "-b:v", "0", "-row-mt", "1", "-threads", "4",
+				"-vf", scaleFilter("1080"), "-pix_fmt", "yuv420p",
+				"-af", "aformat=channel_layouts=" + opusLayouts, "-c:a", "libopus", "-b:a", "96k",
+				"-progress", "pipe:1", "-loglevel", "error", "-y", "out.webm"},
+		},
+		{
+			"closed captions copied into mov", "out.mov", false,
+			[]sourceStream{{0, v, "h264"}, {1, a, "aac"}, {2, s, "eia_608"}},
+			[]string{"-i", "in.mkv", "-map", "0:0", "-map", "0:1", "-map", "0:2", "-c:s:0", "copy",
+				"-c:v", "libx264", "-preset", "medium", "-crf", "28", "-threads", "4",
+				"-vf", scaleFilter("1080"), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+				"-movflags", "+faststart", "-progress", "pipe:1", "-loglevel", "error", "-y", "out.mov"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -151,11 +220,13 @@ func withThreads(args []string, n string) []string {
 }
 
 // TestDropNote pins what a row says about streams the output cannot hold, and
-// that it says nothing when every stream is carried.
+// that it says nothing when every stream is carried. A font attachment left out
+// of a container that cannot hold one is never named.
 func TestDropNote(t *testing.T) {
-	v, a, s := videoStream, audioStream, subtitleStream
+	v, a, s, f := videoStream, audioStream, subtitleStream, attachmentStream
 	meta := videoMetadata{streams: []sourceStream{
 		{0, v, "h264"}, {1, a, "aac"}, {2, a, "aac"}, {3, s, "subrip"}, {4, s, "hdmv_pgs_subtitle"}, {5, s, "dvd_subtitle"},
+		{6, f, "ttf"},
 	}}
 	tests := map[string]string{
 		"film.mkv":     "",
@@ -170,5 +241,11 @@ func TestDropNote(t *testing.T) {
 	}
 	if got := dropNote(videoMetadata{}, "out.mp4"); got != "" {
 		t.Errorf("dropNote with no streams = %q, want none", got)
+	}
+	fonts := videoMetadata{streams: []sourceStream{{0, v, "h264"}, {1, s, "ass"}, {2, f, "ttf"}}}
+	for _, dest := range []string{"film.mp4", "film.mov", "film.webm", "film.mkv"} {
+		if got := dropNote(fonts, dest); got != "" {
+			t.Errorf("dropNote(%s) for an ASS subtitle and its font = %q, want none", dest, got)
+		}
 	}
 }

@@ -67,6 +67,15 @@ func TestMarkInPlaceCollisionsCaseOnly(t *testing.T) {
 	}
 }
 
+// sameDestination reports whether destinations a and b may be one file, where
+// srcA is the source a is named after: mayBeOne asked of one pair.
+func sameDestination(a, b, srcA string) bool {
+	var look lookup
+	same := false
+	look.mayBeOne(&dest{path: b, file: look.file(b)}, []*dest{look.dest(a, srcA)}, func(int) { same = true })
+	return same
+}
+
 // TestSameDestination pins the filesystem-independent answers: identical
 // spellings are one destination, and destinations that differ only in case are
 // one exactly when the filesystem says so.

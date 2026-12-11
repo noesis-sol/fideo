@@ -23,7 +23,7 @@ type ipMutant struct {
 	new    string
 }
 
-const ipPlaceStep = "\tif dest == src || agreed || sameFile(dest, src) {\n\t\terr = os.Rename(tmp, dest)\n\t} else {\n\t\terr = renameNoReplace(tmp, dest)\n\t}"
+const ipPlaceStep = "\tif dest == src || sameFile(dest, src) {\n\t\terr = os.Rename(tmp, dest)\n\t} else {\n\t\terr = placeOutput(tmp, dest, agreed)\n\t}"
 
 const ipPlaceFailed = "\t\treturn \"\", fmt.Errorf(\"failed to replace original: %w\", err)\n\t}\n\t// Asked after the rename"
 
@@ -37,8 +37,8 @@ var ipMutants = []ipMutant{
 		old: ipFailedEncodeCleanup,
 		new: strings.Replace(ipFailedEncodeCleanup, "os.Remove(output)", "os.Remove(path)", 1)},
 	{name: "createScratch writes through whatever is at the scratch path", breaks: "BystandersUntouched",
-		old: "\tif err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {\n\t\treturn err\n\t}\n\tf, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)",
-		new: "\t_ = fs.ErrNotExist\n\tf, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE, 0o600)"},
+		old: "\tif err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {\n\t\treturn err\n\t}\n\tf, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)",
+		new: "\t_ = fs.ErrNotExist\n\tf, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE, perm)"},
 	{name: "a failed encode removes the destination, not the scratch file", breaks: "BystandersUntouched",
 		old: ipFailedEncodeCleanup,
 		new: strings.Replace(ipFailedEncodeCleanup, "os.Remove(output)", "os.Remove(finalDest)", 1)},
@@ -49,8 +49,8 @@ var ipMutants = []ipMutant{
 		old: "return filepath.Join(dir, \".\"+stem+\".\"+srcTag+tempOutputMarker+ext)",
 		new: "return filepath.Join(dir, stem+\"-\"+srcTag+\"-new\"+ext)"},
 	{name: "createScratch makes the scratch file world-readable", breaks: "NotWiderThanSource",
-		old: "os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)",
-		new: "os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)"},
+		old: "perm = 0o600",
+		new: "perm = 0o644"},
 	{name: "copyFileAttrs does not restore the source's mode", breaks: "NotWiderThanSource",
 		old: "\tif err := os.Chmod(dst, si.Mode().Perm()); err != nil {\n\t\treturn err\n\t}\n",
 		new: ""},
@@ -61,11 +61,29 @@ var ipMutants = []ipMutant{
 		old: ipPlaceFailed,
 		new: strings.Replace(ipPlaceFailed, "return \"\", fmt.Errorf(\"failed to replace original: %w\", err)", "return \"\", nil", 1)},
 	{name: "finishInPlace renames over a destination nobody agreed to replace", breaks: "NewcomerSurvives",
-		old: "\tif dest == src || agreed || sameFile(dest, src) {\n\t\terr = os.Rename(tmp, dest)",
+		old: "\tif dest == src || sameFile(dest, src) {\n\t\terr = os.Rename(tmp, dest)",
 		new: "\tif true {\n\t\terr = os.Rename(tmp, dest)"},
 	{name: "renameNoReplace renames without looking when the link is refused", breaks: "NewcomerSurvives",
 		old: "\tif _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {",
 		new: "\tif _, err := os.Lstat(dest); false && !errors.Is(err, fs.ErrNotExist) {"},
+	{name: "renameNoReplace looks, then renames, where links are refused, though the exclusive rename works", breaks: "NewcomerSurvives",
+		old: "\tif err := renameExclusive(tmp, dest); !errors.Is(err, errors.ErrUnsupported) {\n\t\treturn err\n\t}\n",
+		new: ""},
+	{name: "an Overwrite answer covers whatever holds the destination's name", breaks: "NewcomerSurvives",
+		old: "err == nil && unchanged(fi, agreed)",
+		new: "err == nil && fi != nil"},
+	{name: "an Overwrite answer covers the file however it was written over", breaks: "NewcomerSurvives",
+		old: "return os.SameFile(now, shown) && now.Size() == shown.Size() && now.ModTime().Equal(shown.ModTime())",
+		new: "return os.SameFile(now, shown)"},
+	{name: "finishInPlace replaces or removes the source however it changed", breaks: "ChangedSourceSurvives",
+		old: "\tif !read.still(src) {",
+		new: "\tif false && !read.still(src) {"},
+	{name: "the source is looked up again once ffmpeg has started", breaks: "ChangedSourceSurvives",
+		old: "\t\tvs.send(processingStartMsg{idx: idx})\n\n",
+		new: "\t\tvs.send(processingStartMsg{idx: idx})\n\t\tif inPlace {\n\t\t\tread, _ = lookSource(path)\n\t\t}\n\n"},
+	{name: "a symlinked source counts as unchanged while the symlink is", breaks: "ChangedSourceSurvives",
+		old: "unchanged(now.entry, read.entry) && unchanged(now.file, read.file)",
+		new: "unchanged(now.entry, read.entry)"},
 }
 
 // TestInPlaceMutants needs FIDEO_INPLACE_MUTANTS=1 (scripts/verify-inplace.sh

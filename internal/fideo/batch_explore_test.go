@@ -69,8 +69,8 @@ var exProperties = []exProperty{
 		"The UI is never left processing with no encode running and no prompt shown.",
 		"The app ignores q, c and ctrl+c for good; the user has to kill it."},
 	{"RowsMatchWorkers",
-		"A row is marked processing only while its encode runs, and processingCount is 0 when none does.",
-		"A file stuck as processing can never be started again in this session."},
+		"A row is marked processing only while its encode runs, and processingCount is the number of rows marked processing.",
+		"A file stuck as processing can never be started again in this session; a wrong count misreports the header and stops the spinner while an encode runs."},
 	{"DoneMeansDone",
 		"The batch is declared done only when no encode is running and no selected file is left unstarted.",
 		"The footer says \"All done!\" for files that were never encoded."},
@@ -268,7 +268,7 @@ func (s *exState) launch(m model, idx int, ctx context.Context, _ context.Cancel
 		s.fail("AskBeforeOverwrite", "%s started over the existing %s without an Overwrite answer to a prompt the user had time to read",
 			f.name, filepath.Base(f.outPath))
 	}
-	if f.overwriteAgreed && s.consent != f.outPath {
+	if f.overwriteAgreed != nil && s.consent != f.outPath {
 		s.fail("AskBeforeOverwrite", "%s started free to replace whatever is at %s without an Overwrite answer to a prompt the user had time to read",
 			f.name, filepath.Base(f.outPath))
 	}
@@ -344,7 +344,11 @@ func (s *exState) enabled(ev exEvent) bool {
 		return !w.encoding
 	case "done":
 		// ffmpeg exited cleanly, which it can do just before a cancel reaches it.
-		return w.encoding
+		// processFile always sends its start first, but a start that arrives
+		// after c is dropped, so the batch must take a done for a file it never
+		// counted as running. The stand-in also sends done with no start at all,
+		// so the batch is checked against a worker that skips it (fideo-8mv).
+		return true
 	case "cancel":
 		// The worker reports a cancel only once it has seen its context cancelled.
 		return w.ctx.Err() != nil
@@ -466,13 +470,18 @@ func (s *exState) check() {
 	if s.m.processing && !s.quit && len(s.workers) == 0 && !s.m.showOverwritePrompt {
 		s.fail("NeverStuck", "the UI is processing with nothing running and no prompt")
 	}
+	rows := 0
 	for i, f := range s.m.files {
-		if f.status == statusProcessing && s.worker(i) == nil {
+		if f.status != statusProcessing {
+			continue
+		}
+		rows++
+		if s.worker(i) == nil {
 			s.fail("RowsMatchWorkers", "%s is marked processing with no encode running", f.name)
 		}
 	}
-	if len(s.workers) == 0 && s.m.processingCount != 0 {
-		s.fail("RowsMatchWorkers", "processingCount is %d with no encode running", s.m.processingCount)
+	if s.m.processingCount != rows {
+		s.fail("RowsMatchWorkers", "processingCount is %d with %d rows marked processing", s.m.processingCount, rows)
 	}
 }
 
@@ -509,11 +518,13 @@ func (s *exState) perturb() {
 	for i := range s.m.files {
 		f := &s.m.files[i]
 		f.progress, f.info, f.outInfo, f.note, f.err = 0.25, "perturbed", "perturbed", "perturbed", errors.New("perturbed")
-		f.overwriteAgreed = !f.overwriteAgreed // startFile sets it afresh for each launch
+		f.overwriteAgreed = exToggle(f.overwriteAgreed, s.sc.dir) // startFile sets it afresh for each launch
+		f.claim = nil                                             // a kept lookup: without it claimOf looks the claim up again
 	}
 	if !s.m.showOverwritePrompt {
 		s.m.overwriteCursor = (s.m.overwriteCursor + 1) % 3
 		s.m.pendingOutputFile = "perturbed"
+		s.m.promptedFile = exToggle(s.m.promptedFile, s.sc.dir)
 		s.m.currentIdx = (s.m.currentIdx + 1) % n
 		s.m.promptRaisedAt = s.m.promptRaisedAt.Add(-time.Hour)
 	}
@@ -565,15 +576,15 @@ var exModelFields = map[string]string{
 	"processing": "state", "processingCount": "state", "totalToProcess": "display", "completedCount": "display",
 	"done": "display", "userCancelled": "state",
 	"showOverwritePrompt": "state", "overwriteCursor": "state", "pendingOutputFile": "state", "currentIdx": "state",
-	"promptRaisedAt": "state",
-	"progressBar":    "display", "spinner": "display", "cancels": "state",
-	"config": "fixed", "videoService": "fixed", "launch": "fixed", "clock": "fixed", "err": "display",
+	"promptRaisedAt": "state", "promptedFile": "state",
+	"progressBar": "display", "spinner": "display", "cancels": "state",
+	"config": "fixed", "videoService": "fixed", "launch": "fixed", "clock": "fixed", "look": "fixed", "err": "display",
 }
 
 var exFileFields = map[string]string{
 	"path": "fixed", "name": "fixed", "selected": "state", "explicit": "fixed", "status": "state",
 	"progress": "display", "info": "display", "outInfo": "display", "outPath": "state",
-	"note": "display", "err": "display", "overwriteAgreed": "display",
+	"note": "display", "err": "display", "overwriteAgreed": "display", "claim": "display",
 }
 
 // fingerprint is the state reduced to what the batch decides on. Two states
@@ -586,12 +597,13 @@ func (s *exState) fingerprint() string {
 	b := make([]byte, 0, 96)
 	b = append(b, bit(m.processing), bit(m.userCancelled), bit(m.showOverwritePrompt))
 	b = strconv.AppendInt(b, int64(m.processingCount), 10)
-	cursor, current, shown, settled := 0, 0, "", false
+	cursor, current, shown, settled, looked := 0, 0, "", false, false
 	if m.showOverwritePrompt {
 		cursor, current, shown = m.overwriteCursor, m.currentIdx, m.pendingOutputFile
 		settled = s.now.Sub(m.promptRaisedAt) >= promptSettle
+		looked = m.promptedFile != nil // the directory does not change, so only whether the lookup worked
 	}
-	b = append(b, '|', byte(cursor), byte(current), bit(settled))
+	b = append(b, '|', byte(cursor), byte(current), bit(settled), bit(looked))
 	b = append(b, shown...)
 	b = append(b, '|')
 	b = append(b, s.read...)
@@ -846,4 +858,14 @@ func TestBatchExploreFields(t *testing.T) {
 			}
 		}
 	}
+}
+
+// exToggle swaps a looked-up file for nil and nil for one (dir's own entry), so
+// perturb changes the field whichever it holds.
+func exToggle(fi os.FileInfo, dir string) os.FileInfo {
+	if fi != nil {
+		return nil
+	}
+	fi, _ = os.Lstat(dir)
+	return fi
 }

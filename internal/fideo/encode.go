@@ -7,12 +7,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,8 +81,8 @@ func getOutputPath(inputPath, outputFormat string) string {
 	return filepath.Join(dir, outputPrefix+base)
 }
 
-// tempOutputMarker tags the scratch files written during an in-place encode, so
-// findVideos can ignore any that a crash leaves behind.
+// tempOutputMarker tags the scratch file every encode writes, so findVideos can
+// ignore any that a crash leaves behind.
 const tempOutputMarker = ".fideo-tmp"
 
 // inPlaceDest returns the final destination for an in-place (--overwrite) encode:
@@ -102,12 +102,13 @@ func inPlaceDest(inputPath, outputFormat string) string {
 	return strings.TrimSuffix(inputPath, ext) + "." + outputFormat
 }
 
-// tempOutputPath returns a hidden, batch-unique scratch path next to dest. ffmpeg
-// can't read and write the same file, so an in-place encode writes here and then
-// atomically renames over dest on success. The source's container is folded into
-// the name so two inputs resolving to the same dest (e.g. a.mov and a.mp4 both
-// under --format mp4) don't collide on one temp; dest's extension is preserved so
-// ffmpeg still infers the right muxer from the filename.
+// tempOutputPath returns a hidden, batch-unique scratch path next to dest. Every
+// encode writes here and is put at dest only on success: ffmpeg can't read and
+// write the same file, and must never open a name the user can see. The source's
+// container is folded into the name so two inputs resolving to the same dest
+// (e.g. a.mov and a.mp4 both under --format mp4) don't collide on one temp;
+// dest's extension is preserved so ffmpeg still infers the right muxer from the
+// filename.
 func tempOutputPath(dest, source string) string {
 	dir := filepath.Dir(dest)
 	ext := filepath.Ext(dest)
@@ -119,19 +120,19 @@ func tempOutputPath(dest, source string) string {
 	return filepath.Join(dir, "."+stem+"."+srcTag+tempOutputMarker+ext)
 }
 
-// createScratch creates the in-place scratch file tmp, empty and readable only
-// by its owner, before ffmpeg starts. Left to ffmpeg it would be created with the
-// default umask (typically 0644), so a private 0600 source's re-encoded contents
-// would be readable by other users for the whole encode, until finishInPlace
-// gives it the source's mode. ffmpeg -y truncates the file but keeps its mode.
-// Any stale file at tmp (a crashed run's leftover, or a planted symlink) is
-// removed first and the new one created exclusively, so ffmpeg never writes
-// through a file it did not get from here.
-func createScratch(tmp string) error {
+// createScratch creates the scratch file tmp, empty and with mode perm (cut by
+// the umask), before ffmpeg starts. An in-place encode passes 0o600: left to
+// ffmpeg the file would be created with the default umask (typically 0644), so a
+// private 0600 source's re-encoded contents would be readable by other users for
+// the whole encode, until finishInPlace gives it the source's mode. ffmpeg -y
+// truncates the file but keeps its mode. Any stale file at tmp (a crashed run's
+// leftover, or a planted symlink) is removed first and the new one created
+// exclusively, so ffmpeg never writes through a file it did not get from here.
+func createScratch(tmp string, perm os.FileMode) error {
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return err
 	}
@@ -146,11 +147,16 @@ func createScratch(tmp string) error {
 // discarded, src is kept untouched, and the returned note says why. A format
 // conversion is applied whatever its size: the user asked for the new container.
 //
-// agreed says the user chose Overwrite at the prompt for a file that was at dest
-// when the encode started. Without it, a conversion's dest was free then, so a
-// file there now arrived during the encode and nobody agreed to replace it: it
+// read is src as it was looked up before ffmpeg read it. src is replaced or
+// removed only while it is still that file: one another program wrote over or
+// put in its place during the encode is left alone, nothing is placed, and the
+// error says so.
+//
+// agreed is the file at dest the user chose Overwrite for at the prompt (nil
+// for none). A conversion replaces only that file (see placeOutput): anything
+// else at dest arrived during the encode and nobody agreed to replace it, so it
 // is left alone, as is src, and the error says so.
-func finishInPlace(tmp, dest, src string, agreed bool) (note string, err error) {
+func finishInPlace(tmp, dest, src string, read sourceLook, agreed os.FileInfo) (note string, err error) {
 	if sameFile(dest, src) {
 		ti, terr := os.Stat(tmp)
 		si, serr := os.Stat(src)
@@ -164,14 +170,20 @@ func finishInPlace(tmp, dest, src string, agreed bool) (note string, err error) 
 		_ = os.Remove(tmp)
 		return "", fmt.Errorf("failed to replace original: %w", err)
 	}
+	// A source that changed between this look and the rename or removal below
+	// is still replaced or removed: no call compares and renames in one step.
+	if !read.still(src) {
+		_ = os.Remove(tmp)
+		return "", fmt.Errorf("kept %s: it changed during the encode, and was left alone", filepath.Base(src))
+	}
 	// dest == src compares names on purpose: a plain --overwrite lands on the
 	// source's own name, and must not depend on a lookup. A dest that is another
 	// name of the source (a link to it) is the source too, which --overwrite
 	// already agreed to replace.
-	if dest == src || agreed || sameFile(dest, src) {
+	if dest == src || sameFile(dest, src) {
 		err = os.Rename(tmp, dest)
 	} else {
-		err = renameNoReplace(tmp, dest)
+		err = placeOutput(tmp, dest, agreed)
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
@@ -190,13 +202,64 @@ func finishInPlace(tmp, dest, src string, agreed bool) (note string, err error) 
 	return "", nil
 }
 
+// placeOutput moves the finished scratch file tmp to dest. It replaces what is
+// at dest only while that is agreed, the entry the user chose Overwrite for at
+// the prompt, as it was then (unchanged): the answer was about that file, not
+// about whatever holds its name when the encode ends. Otherwise dest must be
+// free (renameNoReplace), and the error matches fs.ErrExist when it is not.
+// Between the lookup of dest and the rename, another file put at dest is
+// replaced.
+func placeOutput(tmp, dest string, agreed os.FileInfo) error {
+	if agreed != nil {
+		if fi, err := os.Lstat(dest); err == nil && unchanged(fi, agreed) {
+			return os.Rename(tmp, dest)
+		}
+	}
+	return renameNoReplace(tmp, dest)
+}
+
+// unchanged reports whether now, an entry looked up again, is the file that
+// shown describes, with the size and modification time it had then. A file
+// another program wrote over in place keeps its identity but not its time, and
+// one created after the shown file was removed can be given its inode number.
+func unchanged(now, shown os.FileInfo) bool {
+	return os.SameFile(now, shown) && now.Size() == shown.Size() && now.ModTime().Equal(shown.ModTime())
+}
+
+// sourceLook is an in-place encode's source as it was before ffmpeg read it:
+// the entry at its name (os.Lstat) and the file that entry names (os.Stat).
+// The two differ only for a symlink, which is replaced or removed as itself
+// while ffmpeg reads the file it points to, so both must be unchanged.
+type sourceLook struct{ entry, file os.FileInfo }
+
+func lookSource(p string) (sourceLook, error) {
+	entry, err := os.Lstat(p)
+	if err != nil {
+		return sourceLook{}, err
+	}
+	file, err := os.Stat(p)
+	if err != nil {
+		return sourceLook{}, err
+	}
+	return sourceLook{entry, file}, nil
+}
+
+// still reports whether p is still the source read describes. A lookup that
+// fails is not an answer: it reports false, and the source is kept.
+func (read sourceLook) still(p string) bool {
+	now, err := lookSource(p)
+	return err == nil && unchanged(now.entry, read.entry) && unchanged(now.file, read.file)
+}
+
 // renameNoReplace moves tmp to dest only while nothing is at dest, and fails
 // with an error matching fs.ErrExist otherwise. A hard link fails when its name
 // is taken, so os.Link checks and claims dest in one step; tmp, now a second
 // name of the same file, is then removed. Filesystems without hard links (FAT,
-// exFAT, some network shares) refuse the link: there dest is looked up first and
-// then renamed onto, and a file that arrives between the two is replaced. A
-// lookup that fails is not taken to mean dest is free.
+// exFAT, some network shares) refuse the link: there the platform's no-replace
+// rename (renameExclusive) checks and moves in one step. Where that is refused
+// too (exFAT on macOS), dest is looked up first and then renamed onto, and a
+// file that arrives between the two is replaced. A lookup that fails is not
+// taken to mean dest is free.
 func renameNoReplace(tmp, dest string) error {
 	err := os.Link(tmp, dest)
 	if err == nil {
@@ -204,6 +267,9 @@ func renameNoReplace(tmp, dest string) error {
 		return nil
 	}
 	if errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	if err := renameExclusive(tmp, dest); !errors.Is(err, errors.ErrUnsupported) {
 		return err
 	}
 	if _, err := os.Lstat(dest); !errors.Is(err, fs.ErrNotExist) {
@@ -266,20 +332,6 @@ func sameFile(a, b string) bool {
 	return os.SameFile(ai, bi)
 }
 
-// sameEntry reports whether a and b are known to name one directory entry: a
-// symlink itself (os.Lstat) rather than the file it points to.
-func sameEntry(a, b string) bool {
-	ai, err := os.Lstat(a)
-	if err != nil {
-		return false
-	}
-	bi, err := os.Lstat(b)
-	if err != nil {
-		return false
-	}
-	return os.SameFile(ai, bi)
-}
-
 // distinctFiles reports whether a and b are known to name two separate existing
 // files. It is false when either cannot be looked up.
 func distinctFiles(a, b string) bool {
@@ -308,17 +360,19 @@ func (m model) resolveOutputPath(idx int) string {
 	}
 	base := getOutputPath(m.files[idx].path, m.config.outputFormat)
 	// A name is taken when it may be one file with another file's output, which
-	// only the filesystem can say (sameDestination): A.mp4 and a.mov share
-	// out_a.mp4 on a case-insensitive filesystem, and so do two sources named
-	// through two spellings of one directory.
-	var claimed []string
+	// only the filesystem can say (mayBeOne): A.mp4 and a.mov share out_a.mp4 on
+	// a case-insensitive filesystem, and so do two sources named through two
+	// spellings of one directory.
+	claimed := make([]*dest, 0, len(m.files))
 	for j := range m.files {
 		if j != idx && m.files[j].outPath != "" {
-			claimed = append(claimed, m.files[j].outPath)
+			claimed = append(claimed, m.look.claimOf(&m.files[j]))
 		}
 	}
 	taken := func(p string) bool {
-		return slices.ContainsFunc(claimed, func(c string) bool { return sameDestination(p, c, m.files[idx].path) })
+		found := false
+		m.look.mayBeOne(&dest{path: p, file: m.look.file(p)}, claimed, func(int) { found = true })
+		return found
 	}
 	if !taken(base) {
 		return base
@@ -335,6 +389,15 @@ func (m model) resolveOutputPath(idx int) string {
 			return cand
 		}
 	}
+}
+
+// claimOf returns f's claim on its outPath as fillSlots looked it up when it
+// made the claim, or, for a claim made another way, looked up now.
+func (l lookup) claimOf(f *videoFile) *dest {
+	if f.claim != nil && f.claim.path == f.outPath {
+		return f.claim
+	}
+	return l.dest(f.outPath, f.path)
 }
 
 // containerOf returns the lowercased container extension of a path (e.g. "mp4").
@@ -714,10 +777,12 @@ type containerProfile struct {
 	audio    func(c compressionConfig) []string
 	muxFlags []string
 	allowsHW bool
-	// subtitle returns the codec argument that carries a source subtitle of
-	// the given codec into this container ("copy" to keep it as it is), or false
-	// when the container cannot hold it. nil means no subtitles at all.
-	subtitle func(codec string) (string, bool)
+	// subtitles maps each source subtitle codec this container can hold to the
+	// codec argument that carries it ("copy" keeps it as it is). A codec with no
+	// entry cannot go in.
+	subtitles map[string]string
+	// attachments says the container holds attachment streams (Matroska only).
+	attachments bool
 }
 
 // profileFor returns the encoding profile for a container extension. Unknown
@@ -728,53 +793,61 @@ func profileFor(container string) containerProfile {
 	case "webm":
 		// WebM only accepts VP8/VP9/AV1 video + Vorbis/Opus audio, so H.264
 		// (including the h264_videotoolbox HW encoder) is never usable here.
-		return containerProfile{video: vp9Video, audio: opusAudio, allowsHW: false, subtitle: textAs("webvtt")}
+		return containerProfile{video: vp9Video, audio: opusAudio, allowsHW: false, subtitles: textAs("webvtt", nil)}
 	case "mp4", "mov", "m4v":
 		// +faststart moves the moov atom to the front for progressive playback;
 		// it is only valid for the ISO-BMFF (MP4/MOV) family.
+		var keep map[string]string
+		if container == "mov" {
+			// Closed captions stay closed captions: the mov muxer writes a
+			// QuickTime caption track (c608), which the mp4 one refuses.
+			keep = map[string]string{"eia_608": "copy"}
+		}
 		return containerProfile{
 			video: h264Video, audio: aacAudio,
 			muxFlags: []string{"-movflags", "+faststart"}, allowsHW: true,
-			subtitle: textAs("mov_text"),
+			subtitles: textAs("mov_text", keep),
 		}
 	case "mkv":
-		return containerProfile{video: h264Video, audio: aacAudio, allowsHW: true, subtitle: matroskaSubtitle}
-	default: // avi and any unknown container: no subtitle stream ffmpeg can write
+		return containerProfile{video: h264Video, audio: aacAudio, allowsHW: true, subtitles: matroskaSubtitles, attachments: true}
+	case "avi":
+		return containerProfile{video: h264Video, audio: aacAudio, allowsHW: true, subtitles: map[string]string{"xsub": "copy"}}
+	default: // any unknown container: no subtitle stream ffmpeg can write
 		return containerProfile{video: h264Video, audio: aacAudio, allowsHW: true}
 	}
 }
 
-// textSubtitleCodecs are the text subtitle codecs ffmpeg can convert to the
-// text format of each container. Bitmap subtitles (hdmv_pgs_subtitle,
-// dvd_subtitle, dvb_subtitle) are pictures and cannot become text.
-var textSubtitleCodecs = map[string]bool{
-	"subrip": true, "ass": true, "ssa": true, "mov_text": true, "webvtt": true, "text": true,
+// textSubtitleCodecs are the subtitle codecs ffmpeg decodes to text, so it can
+// convert them to the text format of each container: the closed captions
+// (eia_608) and the formats of subtitle files included. Bitmap subtitles
+// (hdmv_pgs_subtitle, dvd_subtitle, dvb_subtitle, xsub) are pictures and cannot
+// become text; ttml, dvb_teletext, hdmv_text_subtitle, arib_caption and ivtv_vbi
+// have no decoder in ffmpeg, so they cannot be converted at all.
+var textSubtitleCodecs = []string{
+	"subrip", "ass", "ssa", "mov_text", "webvtt", "text", "eia_608",
+	"jacosub", "microdvd", "mpl2", "pjs", "realtext", "sami", "stl", "subviewer", "subviewer1", "vplayer",
 }
 
-// textAs is a container's subtitle rule when its one subtitle format is a
-// text format (mov_text for MP4/MOV, webvtt for WebM): a text subtitle is
-// converted to it, a bitmap one cannot go in.
-func textAs(codec string) func(string) (string, bool) {
-	return func(source string) (string, bool) {
-		return codec, textSubtitleCodecs[source]
+// textAs is the subtitle table of a container whose text format is codec
+// (mov_text for MP4/MOV, webvtt for WebM, SubRip for Matroska): every text
+// subtitle is converted to it, and keep overrides that for the codecs it names.
+func textAs(codec string, keep map[string]string) map[string]string {
+	table := map[string]string{}
+	for _, source := range textSubtitleCodecs {
+		table[source] = codec
 	}
+	maps.Copy(table, keep)
+	return table
 }
 
-// matroskaSubtitleCodecs are the subtitle codecs the Matroska muxer takes as
-// they are, bitmaps included.
-var matroskaSubtitleCodecs = map[string]bool{
-	"subrip": true, "ass": true, "ssa": true, "webvtt": true,
-	"hdmv_pgs_subtitle": true, "dvd_subtitle": true, "dvb_subtitle": true,
-}
-
-// matroskaSubtitle copies a subtitle Matroska takes as it is, and converts any
-// other text subtitle (mov_text) to SubRip.
-func matroskaSubtitle(source string) (string, bool) {
-	if matroskaSubtitleCodecs[source] {
-		return "copy", true
-	}
-	return "srt", textSubtitleCodecs[source]
-}
+// matroskaSubtitles carries the text and bitmap subtitles the Matroska muxer
+// takes as they are, converts other text subtitles to SubRip, and an XSUB
+// bitmap (from a DivX AVI), which it cannot take, to a DVD one.
+var matroskaSubtitles = textAs("srt", map[string]string{
+	"subrip": "copy", "ass": "copy", "ssa": "copy", "webvtt": "copy",
+	"hdmv_pgs_subtitle": "copy", "dvd_subtitle": "copy", "dvb_subtitle": "copy",
+	"xsub": "dvd_subtitle",
+})
 
 // streamPlan is how one encode treats the source's streams: the arguments that
 // select and encode them, and a description of each one the output container
@@ -787,31 +860,35 @@ type streamPlan struct {
 // planStreams carries every stream in streams into a container with profile p.
 // Each video and audio stream is encoded the way a lone one would be (-c:v,
 // -vf, -c:a and -af apply to every stream of their kind); each subtitle is
-// carried by p.subtitle, or dropped when p cannot hold it. A source with at
-// most one video and one audio stream and no subtitle gets no arguments:
-// ffmpeg's own selection then takes exactly those two, and leaves out cover
-// art and data tracks the same way.
+// carried as p.subtitles says, or dropped when p cannot hold it. Attachments
+// are copied where p holds them and otherwise left out unreported: they are
+// the fonts of ASS subtitles, whose styling a container without attachments
+// cannot keep anyway. A source with at most one video and one audio stream, no
+// subtitle and no attachment to carry gets no arguments: ffmpeg's own selection
+// then takes exactly those two, and leaves out cover art, data tracks and
+// attachments the same way.
 func planStreams(streams []sourceStream, p containerProfile) streamPlan {
 	count := map[streamKind]int{}
 	for _, st := range streams {
 		count[st.kind]++
 	}
-	if count[videoStream] <= 1 && count[audioStream] <= 1 && count[subtitleStream] == 0 {
+	attachments := p.attachments && count[attachmentStream] > 0
+	if count[videoStream] <= 1 && count[audioStream] <= 1 && count[subtitleStream] == 0 && !attachments {
 		return streamPlan{}
 	}
 	var plan streamPlan
 	subtitles, carried := 0, 0
 	for _, st := range streams {
 		mapArg := []string{"-map", "0:" + strconv.Itoa(st.index)}
+		if st.kind == attachmentStream && !attachments {
+			continue
+		}
 		if st.kind != subtitleStream {
 			plan.args = append(plan.args, mapArg...)
 			continue
 		}
 		subtitles++
-		codec, ok := "", false
-		if p.subtitle != nil {
-			codec, ok = p.subtitle(st.codec)
-		}
+		codec, ok := p.subtitles[st.codec]
 		if !ok {
 			plan.dropped = append(plan.dropped, fmt.Sprintf("subtitle track %d (%s)", subtitles, st.codec))
 			continue
@@ -1031,15 +1108,13 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 		finalDest = m.resolveOutputPath(idx)
 	}
 
-	// In-place encodes can't write the destination directly (ffmpeg can't read and
-	// write one file), so they go to a scratch temp that is renamed over the source
-	// only after a clean encode. Non-in-place encodes write the out_ file directly.
+	// Every encode writes a scratch file and is put at its destination only after
+	// a clean encode. In place, ffmpeg cannot read and write one file. An out_
+	// file that ffmpeg -y wrote directly would truncate a file that appeared at
+	// that name, or a link to the source put there, after the batch looked.
 	inPlace := m.config.inPlace
 	agreed := m.files[idx].overwriteAgreed
-	output := finalDest
-	if inPlace {
-		output = tempOutputPath(finalDest, path)
-	}
+	output := tempOutputPath(finalDest, path)
 	vs := m.videoService
 
 	vs.workers.Add(1)
@@ -1051,18 +1126,26 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 		// already cancelled, the user aborted during the probe/start window, so
 		// emit a clean cancelMsg (matching the post-Wait path) instead of marking
 		// the file as a hard error with a confusing "context canceled" message.
-		// output is removed best-effort — a no-op if ffmpeg never created it.
-		// An in-place run's scratch temp is removed on any failure, since
-		// createScratch makes it before ffmpeg starts.
+		// The scratch file is removed on any failure, since createScratch makes
+		// it before ffmpeg starts.
 		reportFailure := func(err error) {
-			if ctx.Err() != nil || inPlace {
-				_ = os.Remove(output)
-			}
+			_ = os.Remove(output)
 			if ctx.Err() != nil {
 				vs.send(cancelMsg{idx: idx})
 				return
 			}
 			vs.send(errorMsg{idx: idx, err: err})
+		}
+
+		// In place, the source as it is before the probe and ffmpeg read it:
+		// finishInPlace replaces or removes it only while it is still this file.
+		var read sourceLook
+		if inPlace {
+			var err error
+			if read, err = lookSource(path); err != nil {
+				reportFailure(fmt.Errorf("failed to look up source: %w", err))
+				return
+			}
 		}
 
 		meta, err := vs.probeMetadata(ctx, path)
@@ -1086,11 +1169,14 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 			leftOut = "left out: " + dropped
 		}
 
+		// An out_ file gets the mode ffmpeg would have given it.
+		var perm os.FileMode = 0o666
 		if inPlace {
-			if err := createScratch(output); err != nil {
-				reportFailure(fmt.Errorf("failed to create scratch file: %w", err))
-				return
-			}
+			perm = 0o600
+		}
+		if err := createScratch(output, perm); err != nil {
+			reportFailure(fmt.Errorf("failed to create scratch file: %w", err))
+			return
 		}
 		cmd := vs.buildFFmpegCommand(ctx, path, output, meta, jobs)
 
@@ -1151,9 +1237,8 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 			}
 			// A mid-encode failure (encoder error, disk full, …) leaves ffmpeg's
 			// partially-written output behind; discard it so a corrupt file isn't
-			// left next to the source (the cancel branch above does the same). For a
-			// non-in-place run this is the out_ file; in-place, the scratch temp.
-			// Never the source: output is always the freshly-written destination.
+			// left next to the source (the cancel branch above does the same).
+			// Never the source: output is always the scratch file.
 			_ = os.Remove(output)
 			vs.send(errorMsg{idx: idx, err: errors.New(errMsg)})
 			return
@@ -1163,7 +1248,7 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 		// (dropping a source a format change left under its old name) — or keep
 		// the source when recompressing it didn't make it smaller.
 		if inPlace {
-			note, err := finishInPlace(output, finalDest, path, agreed)
+			note, err := finishInPlace(output, finalDest, path, read, agreed)
 			if err != nil {
 				vs.send(errorMsg{idx: idx, err: err})
 				return
@@ -1173,6 +1258,15 @@ func (m model) processFile(idx int, ctx context.Context, cancel context.CancelFu
 				vs.send(doneMsg{idx: idx, note: note})
 				return
 			}
+		} else if err := placeOutput(output, finalDest, agreed); err != nil {
+			_ = os.Remove(output)
+			if errors.Is(err, fs.ErrExist) {
+				err = fmt.Errorf("%s appeared during the encode, and was left alone", filepath.Base(finalDest))
+			} else {
+				err = fmt.Errorf("failed to write %s: %w", filepath.Base(finalDest), err)
+			}
+			vs.send(errorMsg{idx: idx, err: err})
+			return
 		}
 
 		vs.send(outputInfoMsg{idx: idx, info: vs.getVideoInfo(ctx, finalDest)})
