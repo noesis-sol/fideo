@@ -61,10 +61,10 @@ Four things are stand-ins:
 
 ## Does your change touch it?
 
-Sync commit: `f3434a2`, plus the uncommitted fixes for `fideo-8mv`, `fideo-xkx`, `fideo-vr9`, `fideo-3qq`, `fideo-k1f`, `fideo-8q1`, `fideo-2yt`, `fideo-5hu` and `fideo-6mk`. Once those fixes are committed, put their commit here.
+Sync commit: `49e0d34`.
 
 ```bash
-git diff f3434a2 -- internal/fideo/encode.go 'internal/fideo/rename_*.go' internal/fideo/discover.go internal/fideo/probe.go
+git diff 49e0d34 -- internal/fideo/encode.go 'internal/fideo/rename_*.go' internal/fideo/discover.go internal/fideo/probe.go
 ```
 
 Run the check when that diff touches any of these:
